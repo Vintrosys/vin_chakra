@@ -313,16 +313,17 @@
                 this._clearError(addrInput, addrInput.closest('.tk-field') || addrInput);
               }
             }
+            // State first: changing it reloads the District list
+            if (custObj.state && this._stateSelect && this._stateSelect.value !== custObj.state) {
+              this._stateSelect.value = custObj.state;
+              this._stateSelect.dispatchEvent(new Event('change'));
+            }
             if (custObj.city) {
               const cityInput = this._form.querySelector('[name="custom_city__district_"]');
-              if (cityInput && (!cityInput.value || cityInput.value.trim() === '')) {
+              if (cityInput && !cityInput.value && Array.from(cityInput.options || []).some(o => o.value === custObj.city)) {
                 cityInput.value = custObj.city;
                 this._clearError(cityInput, cityInput.closest('.tk-field') || cityInput);
               }
-            }
-            if (custObj.state && this._stateSelect) {
-              this._stateSelect.value = custObj.state;
-              this._stateSelect.dispatchEvent(new Event('change'));
             }
             this._renderCustomerDetailsCard(custObj, customerInput.closest('.tk-field') || customerInput.parentElement);
           }
@@ -1254,12 +1255,16 @@
           const doctype = opts.doctype || 'Item';
 
           if (doctype === 'Customer') {
-            this._openCustomerQuickEntryModal({
-              initialName: input.value || '',
-              selectOpt: selectOpt,
-              wrap: wrap,
-              input: input
-            });
+            // Open Desk's New Customer dialog on the Customer list. After Save, Desk comes back
+            // here and the new customer is selected (see the Customer list script).
+            const customerTarget = { doctype: 'Customer', fieldname: cf.fieldname, rowIndex: null };
+            if (this._saveDraftToSession) {
+              this._saveDraftToSession(customerTarget);
+            }
+            sessionStorage.setItem('tk_return_to_ticket_support', '1');
+            sessionStorage.setItem('tk_quick_entry_target', JSON.stringify(customerTarget));
+            input.blur();
+            window.location.assign('/desk/chief-technician-dashboard/customer');
             return;
           }
 
