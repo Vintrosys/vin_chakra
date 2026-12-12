@@ -16,6 +16,8 @@ def get_allowed_branches(user=None):
     """(branches, default) the user is limited to, or (None, None) for every branch.
 
     - Administrator, and System Managers who are NOT Chief Technicians: every branch.
+    - Core team (Active Employee with "Assign to Core Team" ticked): every branch, even as a
+      Chief Technician and even with no Employee branch.
     - Chief Technician (even if also System Manager): own Employee branch + every branch
       of that branch's Region. Default = own Employee branch.
     - Chief Technician with no Employee branch / Branch User Permission: nothing (fail closed).
@@ -24,6 +26,10 @@ def get_allowed_branches(user=None):
     roles = frappe.get_roles(user)
 
     if user == "Administrator" or ("System Manager" in roles and "Chief Technician" not in roles):
+        return None, None
+
+    # The core team is assigned to the tickets of every branch, so they see every branch
+    if user in get_core_assignees():
         return None, None
 
     employee_branch = frappe.db.get_value("Employee", {"user_id": user, "status": "Active"}, "branch")
@@ -568,6 +574,99 @@ def get_status_summary(where, values):
     return status_counts, summary, enabled_statuses
 
 
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+
+
+def get_technician_images(users):
+    """
+    Get technician images from File DocType.
+
+    Image filename must match Employee name.
+    Example: Ramya.jpeg, Surya.png.
+
+    Signature images are excluded.
+    """
+
+    users = list(set(u for u in users if u))
+
+    if not users:
+        return {}
+
+    # Get Employee details for the selected users
+    employees = frappe.get_all(
+        "Employee",
+        filters={
+            "user_id": ["in", users],
+            "status": "Active"
+        },
+        fields=[
+            "user_id",
+            "employee_name"
+        ]
+    )
+
+    if not employees:
+        return {}
+
+    # Map employee name to user email
+    employee_names = {
+        e.user_id: (e.employee_name or "").strip().lower()
+        for e in employees
+    }
+
+    images = {}
+
+    # Get files from File DocType only
+    files = frappe.get_all(
+        "File",
+        filters={
+            "is_folder": 0
+        },
+        fields=[
+            "file_name",
+            "file_url",
+            "attached_to_field",
+            "creation"
+        ],
+        order_by="creation desc"
+    )
+
+    for file in files:
+
+        file_name = file.file_name or ""
+        file_url = file.file_url or ""
+
+        # Only image files
+        if not file_url.lower().endswith(IMAGE_EXTENSIONS):
+            continue
+
+        # Exclude agent signature images
+        if file.attached_to_field == "custom_agent_signature":
+            continue
+
+        # Get filename without extension
+        image_name = file_name.rsplit(".", 1)[0].strip().lower()
+
+        if not image_name:
+            continue
+
+        # Match image filename with Employee name
+        for user, employee_name in employee_names.items():
+
+            if not employee_name:
+                continue
+
+            if image_name == employee_name:
+
+                # Newest matching image is selected
+                if user not in images:
+                    images[user] = file_url
+
+                break
+
+    return images
+
+
 @frappe.whitelist()
 def get_technician_map_data(date, technician=None, customer=None, ticket_status=None):
     if not (frappe.has_permission("HD Ticket", "read") and ("Chief Technician" in frappe.get_roles() or "System Manager" in frappe.get_roles())):
@@ -630,16 +729,24 @@ def get_technician_map_data(date, technician=None, customer=None, ticket_status=
         # Keep only the latest log per technician
         seen_users = set()
         results = []
+
         for log in all_logs:
             if log.user not in seen_users:
                 seen_users.add(log.user)
                 results.append(log)
-                
+
+        # Get technician images from File DocType
+        images = get_technician_images([r.user for r in results])
+
+        # Add image URL to each technician's result
+        for r in results:
+            r["image"] = images.get(r.user) or ""
+
         result = {
             "mode": "all_technicians",
             "markers": results
         }
-        
+
     # 2. With technician: All completed tickets for technician
     else:
         conditions = ["DATE(cl.timestamp) = %(date)s", "cl.technician = %(technician)s"]
@@ -752,7 +859,8 @@ def get_technician_map_data(date, technician=None, customer=None, ticket_status=
         result = {
             "mode": "technician_route",
             "visits": valid_visits,
-            "summary": summary
+            "summary": summary,
+            "image": get_technician_images([technician]).get(technician) or ""
         }
 
     return result
