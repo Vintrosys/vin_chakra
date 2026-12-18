@@ -7,7 +7,7 @@ import frappe
 # Scripts injected before </body> of the SPA pages Frappe does not render itself. The last
 # script of each page also marks a page that already carries the injection.
 INJECTED_SCRIPTS = {
-	"/helpdesk": ("portal_back_btn.js", "ticket_info_modal.js"),
+	"/helpdesk": ("portal_back_btn.js", "ticket_info_modal.js", "ticket_outsourcing.js"),
 	"/hrms": ("hrms_checkin_location.js",),
 }
 
