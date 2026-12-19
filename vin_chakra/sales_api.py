@@ -42,6 +42,24 @@ def get_sales_person_checkin_access() -> dict:
 
 
 @frappe.whitelist()
+def get_sales_target_summary() -> dict:
+    """This month's Target and Achieved amount for the Desk bar beside Day Check-in.
+
+    Same rules as the Monthly Target Report's Sales Person view: the Employee's Monthly
+    Target; achieved = Quotations and Sales Invoices whose Sales Person is linked to this
+    Employee. Not cached, so a new document shows the next time the Desk home loads.
+    """
+    from vin_chakra.vin_chakra.report.monthly_target_report.monthly_target_report import (
+        get_employee_target_summary,
+    )
+
+    employee = _get_sales_employee(frappe.session.user)
+    if not employee:
+        return {}
+    return get_employee_target_summary(employee, ("Sales Person",))
+
+
+@frappe.whitelist()
 def sales_day_attendance_status() -> dict:
     """Current IN/OUT state, used to switch the button between Check-in and Check-out."""
     employee = _get_sales_employee(frappe.session.user)
@@ -57,7 +75,7 @@ def sales_mark_day_attendance(
     longitude: Optional[float] = None,
     accuracy: Optional[float] = None,
 ) -> dict:
-    """Creates the Employee Checkin (IN needs a location, OUT does not)."""
+    """Creates the Employee Checkin (both IN and OUT need a location)."""
     employee = _get_sales_employee(frappe.session.user)
     if not employee:
         return {"status": "error", "message": "Only Sales Persons can use this."}
@@ -71,7 +89,8 @@ def sales_mark_day_attendance(
     if log_type == "OUT" and state == "OUT":
         return {"status": "error", "message": "You are not checked in."}
 
-    if log_type == "IN" and (latitude is None or longitude is None):
-        return {"status": "error", "message": "Location is required for Day Check-in."}
+    if latitude is None or longitude is None:
+        label = "Check-in" if log_type == "IN" else "Check-out"
+        return {"status": "error", "message": f"Location is required for Day {label}."}
 
     return mark_day_attendance(log_type, latitude, longitude, accuracy, device_id="Desk")

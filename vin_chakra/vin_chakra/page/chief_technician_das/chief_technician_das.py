@@ -332,24 +332,45 @@ def get_dashboard_data(
         """, summary_values, as_dict=True)
 
         # Leaderboard performance: built from the same tickets as the summary cards and
-        # charts, and credited to each ticket's current assignees (`_assign`) — the same
-        # rule the Ticket Board's technician filter uses. ToDos cancelled when a ticket is
-        # reassigned are not counted, so a technician is never credited with tickets that
-        # were handed over to (and resolved by) someone else.
+        # charts. Total = each ticket's current assignees (`_assign`), the same rule the
+        # Ticket Board's technician filter uses. Resolved = credited only to the technician
+        # who resolved it: the one on its last Check-out (technician_checkout), so other
+        # technicians assigned to the same ticket get no credit. A Resolved ticket with no
+        # Check-out (resolved from Helpdesk) is credited to its assignees, as before.
         assigned_tickets = frappe.db.sql(f"""
             SELECT name, status, _assign
             FROM `tabHD Ticket`
             WHERE {summary_where}
         """, summary_values, as_dict=True)
 
+        resolved_names = [t.name for t in assigned_tickets if t.status == "Resolved"]
+        resolver_of = {}
+        if resolved_names:
+            # Ordered by time, so the last Check-out of each ticket wins
+            for log in frappe.db.sql("""
+                SELECT parent, technician
+                FROM `tabHD Ticket Check Log`
+                WHERE parenttype = 'HD Ticket' AND check_type = 'Check-out'
+                  AND IFNULL(technician, '') != '' AND parent IN %(names)s
+                ORDER BY timestamp ASC
+            """, {"names": resolved_names}, as_dict=True):
+                resolver_of[log.parent] = log.technician
+
         performance_by_user = {}
+
+        def credit(user):
+            return performance_by_user.setdefault(user, frappe._dict(assigned_to=user, total_assigned=0, total_resolved=0))
+
         for t in assigned_tickets:
-            for user in set(json.loads(t._assign or "[]") or []):
+            assignees = set(json.loads(t._assign or "[]") or [])
+            resolver = resolver_of.get(t.name) if t.status == "Resolved" else None
+            # The resolver counts the ticket even if no longer assigned (older tickets)
+            for user in assignees | ({resolver} if resolver else set()):
                 if technician and user != technician:
                     continue
-                p = performance_by_user.setdefault(user, frappe._dict(assigned_to=user, total_assigned=0, total_resolved=0))
+                p = credit(user)
                 p.total_assigned += 1
-                if t.status == "Resolved":
+                if t.status == "Resolved" and (user == resolver or not resolver):
                     p.total_resolved += 1
         performance = sorted(performance_by_user.values(), key=lambda p: p.total_resolved, reverse=True)
 
@@ -574,97 +595,26 @@ def get_status_summary(where, values):
     return status_counts, summary, enabled_statuses
 
 
-IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
-
-
 def get_technician_images(users):
+    """Map each user to the profile photo (`image` field) on their active Employee record.
+
+    Users whose Employee has no photo are left out; callers fall back to "".
     """
-    Get technician images from File DocType.
-
-    Image filename must match Employee name.
-    Example: Ramya.jpeg, Surya.png.
-
-    Signature images are excluded.
-    """
-
-    users = list(set(u for u in users if u))
-
+    users = list({u for u in users if u})
     if not users:
         return {}
 
-    # Get Employee details for the selected users
     employees = frappe.get_all(
         "Employee",
         filters={
             "user_id": ["in", users],
-            "status": "Active"
+            "status": "Active",
+            "image": ["is", "set"],
         },
-        fields=[
-            "user_id",
-            "employee_name"
-        ]
+        fields=["user_id", "image"],
     )
 
-    if not employees:
-        return {}
-
-    # Map employee name to user email
-    employee_names = {
-        e.user_id: (e.employee_name or "").strip().lower()
-        for e in employees
-    }
-
-    images = {}
-
-    # Get files from File DocType only
-    files = frappe.get_all(
-        "File",
-        filters={
-            "is_folder": 0
-        },
-        fields=[
-            "file_name",
-            "file_url",
-            "attached_to_field",
-            "creation"
-        ],
-        order_by="creation desc"
-    )
-
-    for file in files:
-
-        file_name = file.file_name or ""
-        file_url = file.file_url or ""
-
-        # Only image files
-        if not file_url.lower().endswith(IMAGE_EXTENSIONS):
-            continue
-
-        # Exclude agent signature images
-        if file.attached_to_field == "custom_agent_signature":
-            continue
-
-        # Get filename without extension
-        image_name = file_name.rsplit(".", 1)[0].strip().lower()
-
-        if not image_name:
-            continue
-
-        # Match image filename with Employee name
-        for user, employee_name in employee_names.items():
-
-            if not employee_name:
-                continue
-
-            if image_name == employee_name:
-
-                # Newest matching image is selected
-                if user not in images:
-                    images[user] = file_url
-
-                break
-
-    return images
+    return {e.user_id: e.image for e in employees}
 
 
 @frappe.whitelist()

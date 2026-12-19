@@ -8,6 +8,7 @@ frappe.pages['technician-portal'].on_page_show = function (wrapper) {
         wrapper._dashboard.sync_ui_from_state();
         wrapper._dashboard.render_view_structure();
         wrapper._dashboard.fetch_day_attendance_status();
+        wrapper._dashboard.load_target_summary();
         wrapper._dashboard.load_data();
     }
 };
@@ -87,6 +88,7 @@ class TechnicianPortal {
         this.bind_popstate();
         this.fetch_user_fullname();
         this.fetch_day_attendance_status();
+        this.load_target_summary();
         this.load_data();
     }
 
@@ -277,6 +279,15 @@ class TechnicianPortal {
                         <button class="tp-filter-btn" id="tp-btn-filter-toggle">
                             <i class="fa fa-filter"></i> Filters
                         </button>
+                        <!-- Monthly Target / Achieved (hidden until loaded; stays hidden without an Employee) -->
+                        <div class="tp-target-row" id="tp-target-row" style="display: none;">
+                            <div class="tp-target-pill">
+                                <i class="fa fa-bullseye"></i> Target <span class="tp-target-value" id="tp-target-amount">-</span>
+                            </div>
+                            <div class="tp-target-pill">
+                                <i class="fa fa-line-chart"></i> Achieved <span class="tp-target-value tp-achieved" id="tp-achieved-amount">-</span>
+                            </div>
+                        </div>
                     </div>
                     
                     <div class="tp-view-selector">
@@ -569,6 +580,31 @@ class TechnicianPortal {
                         self.render_ticket_calendar(data.tickets);
                     }
                 }
+            }
+        });
+    }
+
+    // This month's Target / Achieved amount (see get_target_summary). Reloaded every time the
+    // portal is shown, so a Quotation or Sales Invoice made in the meantime is included.
+    load_target_summary() {
+        let self = this;
+        frappe.call({
+            method: "vin_chakra.vin_chakra.page.technician_portal.technician_portal.get_target_summary",
+            callback: function (r) {
+                let d = r.message || {};
+                let row = self.wrapper.find("#tp-target-row");
+                if (d.target === undefined) {
+                    row.hide();
+                    return;
+                }
+                let money = (v) => format_currency(v || 0, d.currency, 0);
+                self.wrapper.find("#tp-target-amount").text(money(d.target));
+                self.wrapper.find("#tp-achieved-amount").text(money(d.achieved));
+                // Kept small: the percentage, remaining amount and month show on hover
+                row.attr("title", d.target
+                    ? `${d.percent}% achieved · ${money(d.remaining)} remaining · ${d.month}`
+                    : `${__("No monthly target set")} · ${d.month}`);
+                row.css("display", "");
             }
         });
     }

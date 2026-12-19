@@ -267,6 +267,39 @@ def get_docs(person_type, start, end):
 	)
 
 
+def get_employee_target_summary(employee, person_types):
+	"""This month's Target and Achieved amount of one Employee, by this report's rules, for
+	the Technician Portal and the sales Desk bar. `person_types`: whose documents count, e.g.
+	("Sales Person",) or ("Technician", "Sales Person"). A document matching more than one
+	way (e.g. an invoice with both a Technician and a Sales Person) is counted once."""
+	start, end = get_period({})
+	target_field = find_field("Employee", "Monthly Target") or "custom_monthly_target"
+	emp = frappe.db.get_value("Employee", employee, ["company"], as_dict=True) or frappe._dict()
+	target = (
+		flt(frappe.db.get_value("Employee", employee, target_field))
+		if frappe.db.has_column("Employee", target_field)
+		else 0
+	)
+
+	docs = {}
+	for person_type in person_types:
+		for d in get_docs(person_type, start, end):
+			if d.employee == employee:
+				docs[(d.doc_type, d.name)] = flt(d.amount)
+	achieved = sum(docs.values())
+
+	company = emp.company or frappe.defaults.get_global_default("company")
+	return {
+		"month": start.strftime("%B %Y"),
+		"target": target,
+		"achieved": achieved,
+		"percent": round(achieved / target * 100, 1) if target else 0,
+		"remaining": max(0, target - achieved),
+		"currency": (company and frappe.get_cached_value("Company", company, "default_currency"))
+		or frappe.defaults.get_global_default("currency"),
+	}
+
+
 def get_summary(employees, docs, start):
 	achieved = {}
 	for d in docs:

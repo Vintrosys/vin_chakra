@@ -49,12 +49,13 @@
             });
     }
 
-    // ---------- Day Check-in: Fetch Geolocation -> map + lat/long -> Check-in ----------
-    function day_check_in() {
+    // ---------- Day Check-in / Check-out: Fetch Geolocation -> map + lat/long -> submit ----------
+    function day_attendance_dialog(log_type) {
+        const is_in = log_type === "IN";
         let coords = null;
 
         const d = new frappe.ui.Dialog({
-            title: __("Day Check-in"),
+            title: is_in ? __("Day Check-in") : __("Day Check-out"),
             fields: [
                 {
                     fieldtype: "Button",
@@ -70,13 +71,13 @@
                 { fieldtype: "Column Break" },
                 { fieldtype: "Data", fieldname: "accuracy", label: __("Accuracy (m)"), read_only: 1 },
             ],
-            primary_action_label: __("Check-in"),
+            primary_action_label: is_in ? __("Check-in") : __("Confirm Check-out"),
             primary_action: () => {
                 if (!coords) {
                     frappe.msgprint(__("Please click Fetch Geolocation first."));
                     return;
                 }
-                submit("IN", d, coords);
+                submit(log_type, d, coords);
             },
         });
         d.show();
@@ -140,16 +141,12 @@
         }
     }
 
-    // ---------- Day Check-out: confirmation popup ----------
+    function day_check_in() {
+        day_attendance_dialog("IN");
+    }
+
     function day_check_out() {
-        const d = new frappe.ui.Dialog({
-            title: __("Day Check-out"),
-            fields: [{ fieldtype: "HTML", fieldname: "msg" }],
-            primary_action_label: __("Confirm Check-out"),
-            primary_action: () => submit("OUT", d),
-        });
-        d.fields_dict.msg.$wrapper.html(`<p>${__("Do you want to end your day and check out?")}</p>`);
-        d.show();
+        day_attendance_dialog("OUT");
     }
 
     function on_toggle_click() {
@@ -230,6 +227,11 @@
         if (document.getElementById("sales-checkin-style")) return;
         $(`<style id="sales-checkin-style">
        .sales-checkin-btn { position: fixed; z-index: 2000; box-shadow: none; visibility: hidden; display: inline-block; }
+       .sales-target-pill { padding: 4px 10px; border-radius: 6px; font-size: 13px; line-height: 20px;
+           background: var(--control-bg, #f3f3f3); color: var(--text-color, #1f272e); white-space: nowrap; cursor: default; }
+       .sales-target-pill .sales-target-label { color: var(--text-muted, #6b7280); margin-right: 4px; }
+       .sales-target-pill .sales-target-value { font-weight: 600; }
+       #sales-achieved .sales-target-value { color: var(--green-600, #15803d); }
         </style>`).appendTo("head");
     }
 
@@ -246,16 +248,47 @@
             .appendTo("body");
     }
 
+    // Read-only pill after the buttons (Target / Achieved amount); placed by position_bar too
+    function make_pill(id, label) {
+        return $(`<div id="${id}" class="sales-checkin-btn sales-target-pill">
+                <span class="sales-target-label">${label}</span>
+                <span class="sales-target-value">-</span>
+            </div>`).appendTo("body");
+    }
+
+    // This month's Target and Achieved amount (Monthly Target Report, Sales Person rules).
+    // The bar is rebuilt each time the Desk home opens, so new documents show up then.
+    function refresh_target() {
+        call("get_sales_target_summary").then((t) => {
+            if (t.target === undefined) {
+                $("#sales-target, #sales-achieved").remove();
+                position_bar();
+                return;
+            }
+            const money = (v) => format_currency(v || 0, t.currency, 0);
+            const note = t.target
+                ? __("{0}% achieved · {1} remaining · {2}", [t.percent, money(t.remaining), t.month])
+                : __("No monthly target set · {0}", [t.month]);
+            $("#sales-target .sales-target-value").text(money(t.target));
+            $("#sales-achieved .sales-target-value").text(money(t.achieved));
+            $("#sales-target, #sales-achieved").attr("title", note);
+            position_bar(); // width changed, so re-place the bar
+        });
+    }
+
     function render_bar() {
         inject_style();
         remove_buttons();
 
         make_link_button("btn-hrms", __("HRMS"), "btn-default", HRMS_URL);
         make_button("btn-day-toggle", __("Day Check-in"), "btn-primary", on_toggle_click);
+        make_pill("sales-target", __("Target"));
+        make_pill("sales-achieved", __("Achieved"));
 
         position_bar();
         $(window).off("resize.salescheckin").on("resize.salescheckin", position_bar);
         refresh_state();
+        refresh_target();
     }
 
     // Runs every second: shows buttons on desk home for Sales Person, removes elsewhere

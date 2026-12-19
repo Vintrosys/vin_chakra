@@ -178,6 +178,31 @@ def hand_over_to_technician(reference_type, reference_name, description=None):
         frappe.flags.core_team_assigning, frappe.flags.in_auto_assignment = previous
 
 
+def keep_only_resolver(reference_type, reference_name, resolver):
+    """When `resolver` resolves the ticket, everyone else assigned to it is unassigned, so
+    the ticket (and its leaderboard credit) belongs to the technician who did the work.
+    The core team stays assigned, as in hand_over_to_technician."""
+    current = get_open_assignees(reference_type, reference_name)
+    if resolver not in current:
+        return
+
+    core = set(get_core_assignees())
+    to_remove = [u for u in current if u != resolver and u not in core]
+    if not to_remove:
+        return
+
+    previous = (frappe.flags.get("core_team_assigning"), frappe.flags.get("in_auto_assignment"))
+    # in_auto_assignment: validate_todo_assignment must not block these system changes,
+    # since the resolver is a technician, who may not unassign others by hand
+    frappe.flags.core_team_assigning = True
+    frappe.flags.in_auto_assignment = True
+    try:
+        for user in to_remove:
+            set_assignment_status(reference_type, reference_name, assign_to=user, status="Cancelled", ignore_permissions=True)
+    finally:
+        frappe.flags.core_team_assigning, frappe.flags.in_auto_assignment = previous
+
+
 def assign_core_team_on_ticket(doc, method=None):
     """ToDo after_insert: when a technician is assigned to a ticket, hand it over to them
     (see hand_over_to_technician)."""

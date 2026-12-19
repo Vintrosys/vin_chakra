@@ -11,7 +11,7 @@ app_license = "mit"
 
 app_include_js = [
     "/assets/vin_chakra/js/vin_chakra.js",
-    "/assets/vin_chakra/js/sales_checkin.js"
+    "/assets/vin_chakra/js/sales_checkin.js?v=2"
 ]
 
 # web_include_css = "/assets/vin_chakra/css/vin_chakra.css"

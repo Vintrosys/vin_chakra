@@ -667,6 +667,26 @@ def get_defaults(t, visits, employee=None):
 # --- Employee and claims -----------------------------------------------------------------
 
 
+@frappe.whitelist()
+def get_target_summary() -> dict:
+    """This month's Target and Achieved amount of the logged-in technician, for the portal.
+
+    Uses the Monthly Target Report's rules, so both always agree: the target is the
+    Employee's Monthly Target; achieved is the net total of their Sales Invoices (Technician
+    field) and Quotations (Sales Person linked to their Employee). Drafts count only if the
+    report's INCLUDE_DRAFTS is on. Not cached, so a new Quotation / Sales Invoice shows as
+    soon as the portal reloads. Empty if the user has no active Employee.
+    """
+    from vin_chakra.vin_chakra.report.monthly_target_report import monthly_target_report as mtr
+
+    require_login()
+    employee = get_employee(frappe.session.user, required=False)
+    if not employee:
+        return {}
+
+    return mtr.get_employee_target_summary(employee.name, ("Technician", "Sales Person"))
+
+
 def get_employee(user, required=True):
     employee = frappe.db.get_value(
         "Employee", {"user_id": user, "status": "Active"}, ["name", "company", "employee_name"], as_dict=True

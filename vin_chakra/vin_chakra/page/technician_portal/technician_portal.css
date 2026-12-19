@@ -106,6 +106,53 @@
     letter-spacing: 0.05em;
 }
 
+/* Monthly Target / Achieved: small pills in a tray, same size as the Expense Claim button */
+.tp-target-row {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    background: #f1f5f9;
+    padding: 4px;
+    border-radius: 8px;
+    border: 1px solid var(--tp-border);
+    cursor: default;
+}
+
+.tp-target-pill {
+    background: white;
+    color: var(--tp-text-main);
+    padding: 8px 16px;
+    border-radius: 8px;
+    border: 1px solid var(--tp-border);
+    font-size: 13px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    box-shadow: var(--tp-shadow-sm);
+    white-space: nowrap;
+}
+
+.tp-target-pill i {
+    color: var(--tp-text-muted);
+}
+
+.tp-target-value {
+    font-weight: 800;
+    color: var(--tp-primary);
+}
+
+.tp-target-value.tp-achieved {
+    color: #15803d;
+}
+
+@media (max-width: 480px) {
+    .tp-target-pill {
+        padding: 6px 10px;
+        font-size: 12px;
+    }
+}
+
 /* Filter Panel Styling */
 .tp-filter-bar {
     display: flex;

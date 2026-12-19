@@ -983,6 +983,13 @@ def technician_checkout(ticket_name: str, otp: str, latitude: float, longitude: 
 		ticket.custom_gst_bill_required = gst_bill_required
 	ticket.flags.from_technician_api = True
 	ticket.save(ignore_permissions=True)
+
+	# The technician who resolved the ticket keeps it; the other assignees are unassigned
+	if user in assigned:
+		from vin_chakra.vin_chakra.custom.employee import keep_only_resolver
+
+		keep_only_resolver("HD Ticket", ticket_name, user)
+
 	frappe.db.commit()
 
 	return {
