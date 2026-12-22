@@ -13,7 +13,8 @@ TECH_ROLES = ("Agent", "TP Agent", "Chief Technician")
 # True  = count draft + submitted documents (cancelled are always excluded)
 # False = count only submitted documents
 #
-# Status "Open" is applied to Quotations only (Sales Person report).
+# Quotations count once Approved (workflow), whether approved by hand or by the daily
+# auto-approve job; Lost / Ordered ones are left out (an order is counted by its invoice).
 # Sales Invoices are filtered by docstatus alone, with no status check.
 INCLUDE_DRAFTS = False
 
@@ -221,7 +222,7 @@ def get_docs(person_type, start, end):
 	  - False: docstatus = 1  (submitted only)
 
 	Status filter:
-	  - Quotation:     only status = 'Open' (extra condition below)
+	  - Quotation:     only workflow state Approved, not Lost / Ordered (extra condition below)
 	  - Sales Invoice: no status filter, docstatus only
 	"""
 	ds = "d.docstatus < 2" if INCLUDE_DRAFTS else "d.docstatus = 1"
@@ -243,9 +244,10 @@ def get_docs(person_type, start, end):
 			f"{where} and ifnull(d.custom_technician, '') != ''"
 		)
 	else:
-		# "extra" is an additional status filter: only Quotations are limited to Open
+		# "extra" is an additional status filter: only Quotations are limited to Approved
 		for dt, date_col, extra in [
-			("Quotation", "transaction_date", " and d.status = 'Open'"),
+			("Quotation", "transaction_date",
+				" and d.workflow_state = 'Approved' and d.status not in ('Lost', 'Ordered', 'Partially Ordered')"),
 			("Sales Invoice", "posting_date", ""),
 		]:
 			where = f"where {ds}{extra} and d.{date_col} between %(start)s and %(end)s"

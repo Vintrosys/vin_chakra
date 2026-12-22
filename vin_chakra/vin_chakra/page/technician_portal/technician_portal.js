@@ -2237,17 +2237,14 @@ class TechnicianExpenseClaim {
     row_html(e, locked) {
         let esc = this.esc;
         let types = this.data.expense_types.map((t) => t.name);
+        if (e.expense_type && !types.includes(e.expense_type)) types.push(e.expense_type);
         let dis = locked ? "disabled" : "";
-        // Pick a type from the list or type a new one (Save adds a new type, see get_or_make_expense_type)
-        let list_id = `tp-ec-types-${e.key}`;
         return `
             <div class="tp-ec-row ${locked ? "is-locked" : ""}" data-key="${e.key}">
-                <input type="text" class="form-control tp-ec-type" data-row="expense_type" list="${list_id}" maxlength="60"
-                    value="${esc(e.expense_type || "")}" placeholder="${esc(__("Select or type"))}" autocomplete="off"
-                    aria-label="${esc(__("Expense type"))}" ${dis}>
-                <datalist id="${list_id}">
-                    ${types.map((name) => `<option value="${esc(name)}"></option>`).join("")}
-                </datalist>
+                <select class="form-control tp-ec-type" data-row="expense_type" aria-label="${esc(__("Expense type"))}" ${dis}>
+                    <option value="">${__("Select type")}</option>
+                    ${types.map((name) => `<option value="${esc(name)}" ${name === e.expense_type ? "selected" : ""}>${esc(__(name))}</option>`).join("")}
+                </select>
                 <input type="number" class="form-control tp-ec-number" data-row="amount" value="${esc(e.amount)}" min="0.01" step="0.01"
                     inputmode="decimal" placeholder="0.00" aria-label="${esc(__("Amount"))}" ${dis}>
                 ${locked ? "" : `<button type="button" class="btn tp-ec-del" aria-label="${esc(__("Delete this expense"))}" title="${esc(__("Delete"))}">${frappe.utils.icon("trash-2", "sm")}</button>`}
@@ -2408,7 +2405,7 @@ class TechnicianExpenseClaim {
         }
         if (!form.expenses.length) add("expenses", __("Add at least one expense."));
         form.expenses.forEach((e) => {
-            if (!String(e.expense_type || "").trim()) add("expense_type", __("Select or type the expense type."), e.key);
+            if (!e.expense_type) add("expense_type", __("Select the expense type."), e.key);
             if (!this.amount_ok(e.amount, false)) add("amount", __("Enter an amount above 0."), e.key);
         });
         return found;

@@ -790,29 +790,42 @@ def get_customer_item_rate(
     return flt(rows[0][0]) if rows else 0.0
 
 
-# ─── Auto submit old drafts ──────────────────────────────────────────────────
+# ─── Auto approve old drafts ─────────────────────────────────────────────────
 
 AUTO_SUBMIT_AFTER_DAYS = 7
-# Include old drafts too
-AUTO_SUBMIT_FROM = "2000-01-01"
 
 
 def auto_submit_old_quotations():
-    """Daily job: submit Quotations still in Draft 7 days after creation."""
+    """Daily job: approve (submit) Quotations still in Draft 7 days after they were created.
+
+    Counted from the creation date: editing a Quotation does not restart the 7 days (every
+    change is still saved in its version history). Rejected ones are left alone. Submitting
+    moves the workflow to Approved.
+    """
     cutoff = frappe.utils.add_days(now_datetime(), -AUTO_SUBMIT_AFTER_DAYS)
+    from frappe.model.workflow import get_workflow_name
+
+    workflow = get_workflow_name("Quotation")
+    states = frappe.get_all(
+        "Workflow Document State", filters={"parent": workflow}, pluck="state", order_by="idx asc"
+    ) if workflow else []
 
     names = frappe.get_all(
         "Quotation",
         filters=[
             ["docstatus", "=", 0],
-            ["creation", ">=", AUTO_SUBMIT_FROM],
             ["creation", "<=", cutoff],
+            ["workflow_state", "not in", ["Rejected"]],
         ],
         pluck="name",
     )
 
     for name in names:
         try:
+            if states and frappe.db.get_value("Quotation", name, "workflow_state") not in states:
+                # e.g. "Draft/Open" from an old workflow: Frappe refuses to submit from a state
+                # the workflow doesn't have, so start it from the first state
+                frappe.db.set_value("Quotation", name, "workflow_state", states[0], update_modified=False)
             frappe.get_doc("Quotation", name).submit()
             frappe.db.commit()
         except Exception:
