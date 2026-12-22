@@ -1853,7 +1853,6 @@ class TechnicianPortal {
 // file. Server side: the Expense Claim popup section of technician_portal.py.
 const TP_EXPENSE_API = "vin_chakra.vin_chakra.page.technician_portal.technician_portal.";
 const TP_EC_MAX_LIST_DAYS = 92;  // the longest From–To period (MAX_LIST_DAYS on the server)
-const TP_EC_PRINT_FORMAT = "Expense Claim";  // Print Format name, exact-ah (Print Format list la irukkura name)
 
 class TechnicianExpenseClaim {
     constructor(portal) {
@@ -2238,14 +2237,17 @@ class TechnicianExpenseClaim {
     row_html(e, locked) {
         let esc = this.esc;
         let types = this.data.expense_types.map((t) => t.name);
-        if (e.expense_type && !types.includes(e.expense_type)) types.push(e.expense_type);
         let dis = locked ? "disabled" : "";
+        // Pick a type from the list or type a new one (Save adds a new type, see get_or_make_expense_type)
+        let list_id = `tp-ec-types-${e.key}`;
         return `
             <div class="tp-ec-row ${locked ? "is-locked" : ""}" data-key="${e.key}">
-                <select class="form-control tp-ec-type" data-row="expense_type" aria-label="${esc(__("Expense type"))}" ${dis}>
-                    <option value="">${__("Select type")}</option>
-                    ${types.map((name) => `<option value="${esc(name)}" ${name === e.expense_type ? "selected" : ""}>${esc(__(name))}</option>`).join("")}
-                </select>
+                <input type="text" class="form-control tp-ec-type" data-row="expense_type" list="${list_id}" maxlength="60"
+                    value="${esc(e.expense_type || "")}" placeholder="${esc(__("Select or type"))}" autocomplete="off"
+                    aria-label="${esc(__("Expense type"))}" ${dis}>
+                <datalist id="${list_id}">
+                    ${types.map((name) => `<option value="${esc(name)}"></option>`).join("")}
+                </datalist>
                 <input type="number" class="form-control tp-ec-number" data-row="amount" value="${esc(e.amount)}" min="0.01" step="0.01"
                     inputmode="decimal" placeholder="0.00" aria-label="${esc(__("Amount"))}" ${dis}>
                 ${locked ? "" : `<button type="button" class="btn tp-ec-del" aria-label="${esc(__("Delete this expense"))}" title="${esc(__("Delete"))}">${frappe.utils.icon("trash-2", "sm")}</button>`}
@@ -2406,7 +2408,7 @@ class TechnicianExpenseClaim {
         }
         if (!form.expenses.length) add("expenses", __("Add at least one expense."));
         form.expenses.forEach((e) => {
-            if (!e.expense_type) add("expense_type", __("Select the expense type."), e.key);
+            if (!String(e.expense_type || "").trim()) add("expense_type", __("Select or type the expense type."), e.key);
             if (!this.amount_ok(e.amount, false)) add("amount", __("Enter an amount above 0."), e.key);
         });
         return found;
@@ -2611,48 +2613,103 @@ class TechnicianExpenseClaim {
         d.show();
     }
 
-    // Print: opens the Print Format PDF of the saved Expense Claim(s)
+    // Print: the "Technician Expense Claim" sheet (get_expense_claim_print), one row per claimed
+    // ticket, exactly as the popup shows it (unsaved edits included), then the browser's print
+    // dialog. The window is opened on the click itself so pop-up blockers allow it.
     export_print() {
-        let names = [], unsaved = [];
-
-        if (this.screen === "list") {
-            (this.list ? this.list.tickets : []).forEach((t) => {
-                let draft = this.drafts[t.name];
-                if (draft) {
-                    if (this.form_total(draft.form) > 0) unsaved.push(t.name);
-                } else if (t.claim && t.claim.total > 0) {
-                    names.push(t.claim.name);
-                }
-            });
-        } else if (this.drafts[this.ticket]) {
-            unsaved.push(this.ticket);
-        } else if (this.data && this.data.claim && this.data.claim.total > 0) {
-            names.push(this.data.claim.name);
-        }
-
-        if (unsaved.length) {
-            frappe.msgprint({
-                title: __("Save first"),
-                indicator: "orange",
-                message: __("Print uses the saved Expense Claim. Please click Save first for: {0}", [unsaved.join(", ")]),
-            });
+        let args = this.export_args();
+        if (!args) return;
+        let win = window.open("", "_blank");
+        if (!win) {
+            frappe.msgprint(__("Please allow pop-ups for this site to print."));
             return;
         }
-        if (!names.length) {
-            frappe.msgprint(__("There are no saved claimed expenses to print."));
-            return;
-        }
+        win.document.write(`<p style="font-family:sans-serif;padding:24px;">${__("Preparing the expense claim...")}</p>`);
+        frappe.call({ method: TP_EXPENSE_API + "get_expense_claim_print", args, type: "POST" })
+            .then((r) => {
+                win.document.open();
+                win.document.write(this.print_sheet_html(r.message || {}));
+                win.document.close();
+                win.focus();
+                setTimeout(() => win.print(), 300);
+            })
+            .catch(() => win.close());
+    }
 
-        let q = { format: TP_EC_PRINT_FORMAT, no_letterhead: 1 };
-        let url;
-        if (names.length === 1) {
-            url = "/api/method/frappe.utils.print_format.download_pdf?" +
-                $.param({ doctype: "Expense Claim", name: names[0], ...q });
-        } else {
-            url = "/api/method/frappe.utils.print_format.download_multi_pdf?" +
-                $.param({ doctype: "Expense Claim", name: JSON.stringify(names), ...q });
-        }
-        window.open(url, "_blank");
+    print_sheet_html(p) {
+        let esc = this.esc;
+        let money = (v) => format_number(v || 0, null, 2);
+        let box = (on) => `<span class="box">${on ? "&#10003;" : ""}</span>`;
+        let rows = (p.forms || []).map((f, i) => {
+            let yes = f.payable_by_customer === "Yes";
+            let payable = `<div>${box(yes)} ${__("Yes")}</div><div>${box(f.payable_by_customer === "No")} ${__("No")}</div>`
+                + (yes ? `<div class="collected"><span>Rs.</span><span>${money(f.amount_collected)}</span></div>` : "");
+            let expenses = (f.expenses || []).map((e) => `<div>${esc(__(e.expense_type))} ${money(e.amount).replace(/\.00$/, "")}</div>`).join("");
+            return `<tr>
+                <td class="c">${i + 1}</td>
+                <td>${esc(frappe.datetime.str_to_user(f.journey_date))}</td>
+                <td>${esc(f.ticket)}</td>
+                <td>${esc(f.from_location)}</td>
+                <td>${esc(f.to_location)}</td>
+                <td>${esc(f.trip_reason)}</td>
+                <td>${payable}</td>
+                <td>${expenses}</td>
+                <td class="r">${money(f.total)}</td>
+            </tr>`;
+        }).join("");
+        let period = (p.period || []).length ? (p.period[0] === p.period[1] ? p.period[0] : `${p.period[0]} ${__("to")} ${p.period[1]}`) : "";
+        let claims = (p.claims || []).join(", ");
+        return `<!DOCTYPE html><html><head><meta charset="utf-8">
+<title>${esc(__("Technician Expense Claim"))}${claims ? " - " + esc(claims) : ""}</title>
+<style>
+    @page { size: A4 landscape; margin: 12mm; }
+    * { box-sizing: border-box; }
+    body { font-family: "Inter", "Segoe UI", Arial, sans-serif; color: #111; font-size: 13px; margin: 0; padding: 16px; }
+    .head { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #111; padding-bottom: 12px; }
+    .head h1 { font-size: 22px; font-weight: 500; margin: 0; }
+    .head h2 { font-size: 20px; font-weight: 500; margin: 0; text-align: right; }
+    .muted { color: #555; margin-top: 4px; }
+    .meta { display: flex; justify-content: space-between; margin: 22px 0 14px; font-size: 14px; }
+    .meta span.v { border-bottom: 1px solid #111; padding: 0 12px; margin-left: 6px; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { border: 1px solid #111; padding: 8px; vertical-align: top; }
+    th { background: #f0f0f0; font-weight: 500; text-align: center; }
+    tr { page-break-inside: avoid; }
+    .c { text-align: center; } .r { text-align: right; white-space: nowrap; }
+    .box { display: inline-block; width: 15px; height: 15px; border: 1px solid #111; text-align: center; line-height: 13px; font-size: 12px; margin: 2px 4px 2px 0; vertical-align: middle; }
+    .collected { display: flex; justify-content: space-between; border-bottom: 1px solid #111; margin-top: 4px; }
+    tfoot td { background: #f0f0f0; font-weight: 500; }
+    tfoot tr.sum td { border: none; background: none; font-size: 14px; font-weight: normal; padding-top: 14px; }
+    tfoot tr.sum td.amt { border-bottom: 1px solid #111; }
+    .sign { display: flex; justify-content: space-around; gap: 40px; margin-top: 70px; page-break-inside: avoid; }
+    .sign div { flex: 1; text-align: center; border-top: 1px solid #111; padding-top: 6px; }
+</style></head><body>
+    <div class="head">
+        <div><h1>${esc(p.company)}</h1><div class="muted">${esc(p.branch)}</div></div>
+        <div><h2>${esc(__("TECHNICIAN EXPENSE CLAIM"))}</h2>${claims ? `<div class="muted" style="text-align:right;">${esc(__("Claim No"))}: ${esc(claims)}</div>` : ""}</div>
+    </div>
+    <div class="meta">
+        <div>${esc(__("Employee name"))}: <span class="v">${esc(p.employee_name)}</span></div>
+        <div>${esc(__("Period"))}: <span class="v">${esc(period)}</span></div>
+    </div>
+    <table>
+        <thead><tr>
+            <th style="width:5%">${esc(__("S.No"))}</th><th style="width:10%">${esc(__("Date"))}</th>
+            <th style="width:7%">${esc(__("Trip / Ticket"))}</th><th style="width:13%">${esc(__("From location"))}</th>
+            <th style="width:13%">${esc(__("To location"))}</th><th style="width:8%">${esc(__("Reason for trip"))}</th>
+            <th style="width:15%">${esc(__("Amount payable by customer"))}</th><th style="width:14%">${esc(__("Expenses"))}</th>
+            <th style="width:8%">${esc(__("Total (Rs)"))}</th>
+        </tr></thead>
+        <tbody>${rows}</tbody>
+        <tfoot>
+            <tr><td colspan="8" class="r">${esc(__("Total amount claimed"))}</td><td class="r">${money(p.total)}</td></tr>
+            <!-- Borderless rows, so the labels line up with "Amount payable by customer" and the amounts with Total -->
+            <tr class="sum"><td colspan="6"></td><td colspan="2">${esc(__("Advance received, if any: Rs."))}</td><td class="r amt">${money(p.advance)}</td></tr>
+            <tr class="sum"><td colspan="6"></td><td colspan="2">${esc(__("Balance to be reimbursed: Rs."))}</td><td class="r amt"><b>${money(p.balance)}</b></td></tr>
+        </tfoot>
+    </table>
+    <div class="sign"><div>${esc(__("Approved by"))}</div><div>${esc(__("Accounted by"))}</div><div>${esc(__("Employee sign"))}</div></div>
+</body></html>`;
     }
 
     // POST and save the file; on an error show the server's message instead of leaving the page

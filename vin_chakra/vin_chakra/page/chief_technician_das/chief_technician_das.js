@@ -1494,7 +1494,7 @@ class ChiefTechnicianDashboard {
         if (!is_resolved) return null;
         let date_val = t.resolution_date || t.modified;
         if (!date_val) return null;
-        return frappe.datetime.global_date_format(date_val);
+        return moment(date_val).format("DD/MM/YY");
     }
     get_resolved_by_formatted(t) {
         let is_resolved = ["Resolved", "Closed", "Self-Completed"].includes(t.status);
@@ -1505,7 +1505,7 @@ class ChiefTechnicianDashboard {
         let core = this.core_users || new Set();
         let user = assignees.find(u => !core.has(u)) || assignees[0];
         if (!user) return null;
-        return frappe.user.full_name(user) || user;
+        return (frappe.user.full_name(user) || user).split("@")[0];
     }
     render_ticket_cards(tickets) {
         let self = this;
@@ -1524,10 +1524,15 @@ class ChiefTechnicianDashboard {
         let html = tickets.map(t => {
             let assignees = [];
             try { assignees = JSON.parse(t._assign || "[]"); } catch (e) { assignees = []; }
-            let avatars = assignees.slice(0, 3).map(u => {
-                let initial = u.charAt(0).toUpperCase();
-                return `<div class="ct-assignee-avatar" title="${u}">${initial}</div>`;
-            }).join("");
+            let core = self.core_users || new Set();
+            let assigned_to = [...assignees]
+                .sort((a, b) => core.has(a) - core.has(b)) // technicians first
+                .slice(0, 2)
+                .map(u => (frappe.user.full_name(u) || u).split("@")[0])
+                .join(", ") || "Unassigned";
+            if (assignees.length > 2) assigned_to += ` +${assignees.length - 2}`;
+
+            let address = String(t.custom_address || "").replace(/<[^>]*>/g, " ").trim() || "N/A";
 
             let status_badge = self.get_status_badge(t.status, t.name);
             let priority_badge = `<span class="ct-badge ct-badge-priority-${t.priority}">${t.priority}</span>`;
@@ -1548,13 +1553,10 @@ class ChiefTechnicianDashboard {
                     
                     <div class="ct-card-meta">
                         <div><i class="fa fa-user"></i> <span>Customer: <strong>${t.custom_customer_name || t.customer || 'N/A'}</strong></span></div>
-                        <div><i class="fa fa-calendar-o"></i> <span>Date: ${t.custom_date ? frappe.datetime.global_date_format(t.custom_date) : 'N/A'}</span></div>
-                        ${t.custom_branch ? `<div><i class="fa fa-building-o"></i> <span>Branch: <strong>${frappe.utils.escape_html(t.custom_branch)}</strong></span></div>` : ""}
-                        ${res_date_html}
-                    </div>
-                    
-                    <div style="display:flex; justify-content:space-between; align-items:center; margin-top:8px;">
-                        <div class="ct-assignees">${avatars}${assignees.length > 3 ? `<span class="ct-more-assignees" style="font-size:10px; font-weight:700; color:var(--ct-text-light); margin-left:6px;">+${assignees.length - 3}</span>` : ""}</div>
+                        <div><i class="fa fa-map-marker"></i> <span>Address: ${frappe.utils.escape_html(address)}</span></div>
+                        <div><i class="fa fa-calendar-o"></i> <span>Date: ${t.custom_date ? moment(t.custom_date).format("DD/MM/YY") : 'N/A'}</span></div>
+                        <div><i class="fa fa-building-o"></i> <span>Branch: <strong>${frappe.utils.escape_html(t.custom_branch || 'N/A')}</strong></span></div>
+                        ${res_date ? "" : `<div><i class="fa fa-users"></i> <span>Assigned To: <strong>${frappe.utils.escape_html(assigned_to)}</strong></span></div>`}                        ${res_date_html}
                     </div>
                 </div>
             `;

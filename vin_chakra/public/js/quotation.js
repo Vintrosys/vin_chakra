@@ -705,7 +705,9 @@ function show_previous_quotations_dialog(frm, row) {
 		return;
 	} else {
 		row.__prev_quotes.forEach(q => {
-			let color = q.docstatus === 0 ? 'orange' : 'blue';
+			let approved = q.docstatus === 1 && q.status === 'Open';
+			let color = approved ? 'green' : (q.docstatus === 0 ? 'orange' : 'blue');
+			let status_label = approved ? __('Approved') : q.status;
 			html += `
 				<tr>
 					<td style="white-space: nowrap;">${frappe.datetime.str_to_user(q.date)}</td>
@@ -713,7 +715,7 @@ function show_previous_quotations_dialog(frm, row) {
 					<td>${q.customer_name || ''}</td>
 					<td>${q.qty}</td>
 					<td style="white-space: nowrap;"><b>${format_currency(q.rate, frm.doc.currency)}</b></td>
-					<td><span class="indicator-pill ${color}">${q.status}</span></td>
+					<td><span class="indicator-pill ${color}">${status_label}</span></td>
 				</tr>
 			`;
 		});
@@ -1123,6 +1125,16 @@ function show_previous_quotations_dialog(frm, row) {
 			(frm.doc.items || []).forEach((row) => {
 				apply_customer_rate(frm, row.doctype, row.name, row.item_code);
 			});
+		},
+	});
+
+
+	// Show submitted "Open" quotations as "Approved"
+	frappe.ui.form.on("Quotation", {
+		refresh(frm) {
+			if (frm.doc.docstatus === 1 && frm.doc.status === "Open") {
+				frm.page.set_indicator(__("Approved"), "green");
+			}
 		},
 	});
 

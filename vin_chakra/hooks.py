@@ -153,6 +153,13 @@ permission_query_conditions = {
 	"Quotation": "vin_chakra.utils.quotation.quotation_query"
 }
 
+# Scheduled jobs
+scheduler_events = {
+	"daily": [
+		"vin_chakra.utils.quotation.auto_submit_old_quotations"
+	]
+}
+
 # ---------------
 
 # 		"vin_chakra.tasks.all"

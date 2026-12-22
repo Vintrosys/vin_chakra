@@ -788,3 +788,39 @@ def get_customer_item_rate(
         tuple(values),
     )
     return flt(rows[0][0]) if rows else 0.0
+
+
+# ─── Auto submit old drafts ──────────────────────────────────────────────────
+
+AUTO_SUBMIT_AFTER_DAYS = 7
+# Include old drafts too
+AUTO_SUBMIT_FROM = "2000-01-01"
+
+
+def auto_submit_old_quotations():
+    """Daily job: submit Quotations still in Draft 7 days after creation."""
+    cutoff = frappe.utils.add_days(now_datetime(), -AUTO_SUBMIT_AFTER_DAYS)
+
+    names = frappe.get_all(
+        "Quotation",
+        filters=[
+            ["docstatus", "=", 0],
+            ["creation", ">=", AUTO_SUBMIT_FROM],
+            ["creation", "<=", cutoff],
+        ],
+        pluck="name",
+    )
+
+    for name in names:
+        try:
+            frappe.get_doc("Quotation", name).submit()
+            frappe.db.commit()
+        except Exception:
+            # One failing Quotation must not stop the others
+            frappe.db.rollback()
+            frappe.log_error(
+                title=f"Auto submit failed: {name}",
+                reference_doctype="Quotation",
+                reference_name=name,
+            )
+            frappe.db.commit()
