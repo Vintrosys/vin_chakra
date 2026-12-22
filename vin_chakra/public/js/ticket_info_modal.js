@@ -75,18 +75,11 @@
             targetContainer.style.justifyContent = 'space-between';
             targetContainer.appendChild(btn);
         } else {
-            // Header bar fallback
+            // Header bar fallback (wait if Vue SPA header hasn't mounted yet)
             let headerRight = document.querySelector('header .shrink-0') || document.querySelector('header .flex-1') || document.querySelector('header');
             if (headerRight) {
                 btn.style.marginRight = '10px';
                 headerRight.appendChild(btn);
-            } else {
-                // Fixed floating button fallback
-                btn.style.position = 'fixed';
-                btn.style.top = '14px';
-                btn.style.right = '120px';
-                btn.style.zIndex = '9999';
-                document.body.appendChild(btn);
             }
         }
     }
@@ -901,7 +894,10 @@
             ${createSectionHtml('Core Ticket Fields', '📌', coreGroup)}
             ${createSectionHtml('Ticket Information (Template: Default)', '🛠️', templateGroup)}
             ${tablesHtml}
+            <div id="ct-modal-outsourcing-section" style="margin-top:20px;"></div>
         `;
+
+        loadTicketOutsourcingSection(bodyEl, doc.name || activeTicketId);
 
         // Wire up the customer search combo + Customer Details card
         initCustomerField(bodyEl, doc, optionsMap.customer || []);
@@ -1147,6 +1143,147 @@
         });
         document.body.appendChild(toast);
         setTimeout(() => toast.remove(), 3000);
+    }
+
+    const OUTSOURCING_STATUS_COLORS = {
+        'Sent to Vendor': { bg: '#fff7ed', fg: '#c2410c' },
+        'Partially Received': { bg: '#eff6ff', fg: '#1d4ed8' },
+        'Completed': { bg: '#f0fdf4', fg: '#15803d' },
+        'Received Back': { bg: '#f0fdf4', fg: '#15803d' },
+        'Not Repairable': { bg: '#fef2f2', fg: '#b91c1c' },
+    };
+
+    function escapeOsHtml(str) {
+        if (str === null || str === undefined) return '';
+        return String(str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#039;');
+    }
+
+    function osPill(status) {
+        const c = OUTSOURCING_STATUS_COLORS[status] || { bg: '#f1f5f9', fg: '#475569' };
+        return `<span style="padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; background:${c.bg}; color:${c.fg}; white-space:nowrap;">${escapeOsHtml(status || '')}</span>`;
+    }
+
+    function osFormatDate(value) {
+        if (!value) return '';
+        const [y, m, d] = String(value).split('-');
+        return d ? `${d}-${m}-${y}` : escapeOsHtml(value);
+    }
+
+    function osFormatAmount(value) {
+        return Number(value).toLocaleString('en-IN', { style: 'currency', currency: 'INR' });
+    }
+
+    function renderOsMachine(it) {
+        const name = it.machine_name || it.machine;
+        if (!name) return '-';
+        const sub = [it.model_no, it.machine_brand].filter(Boolean).map(escapeOsHtml).join(' · ');
+        const problem = it.machine_problem
+            ? `<div style="color:#b45309; font-size:11px;">⚠ ${escapeOsHtml(it.machine_problem)}</div>`
+            : '';
+        return `<div style="font-weight:600;">${escapeOsHtml(name)}</div>${sub ? `<div style="color:#64748b; font-size:11px;">${sub}</div>` : ''}${problem}`;
+    }
+
+    function renderOsRecord(rec) {
+        const detail = (label, value) =>
+            value
+                ? `<div><span style="color:#64748b; font-size:11px;">${label}</span><div style="font-weight:600; color:#0f172a; font-size:12px;">${value}</div></div>`
+                : '';
+        const attachment = rec.cr_copy
+            ? `<a href="${escapeOsHtml(encodeURI(rec.cr_copy))}" target="_blank" rel="noopener" style="color:#2563eb; font-weight:600; font-size:12px;">📎 View CR Copy / Bill</a>`
+            : '';
+
+        const rows = (rec.items || [])
+            .map(
+                (it, i) => `
+                <tr style="border-top:1px solid #f1f5f9;">
+                    <td style="padding:8px; color:#64748b;">${i + 1}</td>
+                    <td style="padding:8px; font-weight:600;">${escapeOsHtml(it.outstanding_item)}</td>
+                    <td style="padding:8px;">${escapeOsHtml(it.serial_no)}</td>
+                    <td style="padding:8px;">${renderOsMachine(it)}</td>
+                    <td style="padding:8px;">${escapeOsHtml(it.problem_description || '-')}</td>
+                    <td style="padding:8px;">${osPill(it.item_status)}</td>
+                    <td style="padding:8px;">${osFormatDate(it.returned_date) || '-'}</td>
+                    <td style="padding:8px; text-align:right;">${it.repair_cost ? osFormatAmount(it.repair_cost) : '-'}</td>
+                </tr>`
+            )
+            .join('');
+
+        return `
+            <div style="border:1px solid #e2e8f0; border-radius:10px; margin-bottom:12px; overflow:hidden; background:#fff;">
+                <div style="padding:10px 14px; background:#f8fafc; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; border-bottom:1px solid #e2e8f0;">
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <a href="/app/outsourcing/${encodeURIComponent(rec.name)}" target="_blank" rel="noopener" style="font-weight:700; color:#2563eb; font-size:13px;">${escapeOsHtml(rec.name)}</a>
+                        ${osPill(rec.status)}
+                    </div>
+                    <span style="font-weight:600; color:#0f172a; font-size:13px;">${escapeOsHtml(rec.vendor_name)}</span>
+                </div>
+                <div style="padding:10px 14px; display:grid; grid-template-columns:repeat(auto-fill, minmax(160px, 1fr)); gap:10px;">
+                    ${detail('Vendor Contact', escapeOsHtml(rec.vendor_contact_no))}
+                    ${detail('Sent Date', osFormatDate(rec.outsourcing_date))}
+                    ${detail('Expected Return', osFormatDate(rec.expected_return_date))}
+                    ${detail('CR / Bill No', escapeOsHtml(rec.cr_bill_no))}
+                    ${detail('CR / Bill Date', osFormatDate(rec.cr_bill_date))}
+                    ${attachment ? `<div style="align-self:end;">${attachment}</div>` : ''}
+                </div>
+                <div style="overflow-x:auto; padding:0 14px 10px;">
+                    <table style="width:100%; border-collapse:collapse; min-width:650px; font-size:12px;">
+                        <thead>
+                            <tr style="text-align:left; color:#64748b; background:#f8fafc;">
+                                <th style="padding:8px;">#</th><th style="padding:8px;">Item</th><th style="padding:8px;">Serial No</th>
+                                <th style="padding:8px;">Machine</th><th style="padding:8px;">Problem</th><th style="padding:8px;">Status</th>
+                                <th style="padding:8px;">Returned</th><th style="padding:8px; text-align:right;">Repair Cost</th>
+                            </tr>
+                        </thead>
+                        <tbody>${rows}</tbody>
+                    </table>
+                </div>
+            </div>`;
+    }
+
+    async function loadTicketOutsourcingSection(bodyEl, ticketId) {
+        const container = bodyEl.querySelector('#ct-modal-outsourcing-section');
+        if (!container) return;
+
+        container.innerHTML = `
+            <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; padding-bottom:6px; border-bottom:1px solid #e2e8f0;">
+                <span style="font-size:13px; font-weight:700; color:#1e293b;">🔧 Outsourcing</span>
+            </div>
+            <div style="font-size:12px; color:#64748b; padding:8px 0;">Loading outsourcing details...</div>
+        `;
+
+        try {
+            const resp = await fetch(
+                `/api/method/vin_chakra.vin_chakra.doctype.outsourcing.outsourcing.get_ticket_outsourcing?ticket_name=${encodeURIComponent(ticketId)}`,
+                { cache: 'no-store', headers: { Accept: 'application/json' } }
+            );
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data.exception || `HTTP ${resp.status}`);
+            const records = data.message || [];
+
+            const header = `
+                <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; padding-bottom:6px; border-bottom:1px solid #e2e8f0;">
+                    <span style="font-size:13px; font-weight:700; color:#1e293b;">🔧 Outsourcing ${records.length ? `(${records.length})` : ''}</span>
+                </div>
+            `;
+
+            if (!records.length) {
+                container.innerHTML = `${header}<div style="font-size:12px; color:#64748b; padding:6px 0;">No outsourcing records for this ticket.</div>`;
+                return;
+            }
+
+            container.innerHTML = `${header}${records.map(renderOsRecord).join('')}`;
+        } catch (err) {
+            container.innerHTML = `
+                <div style="padding:10px 12px; color:#b91c1c; background:#fef2f2; border:1px solid #fecaca; border-radius:6px; font-size:12px;">
+                    ⚠️ Could not load outsourcing details: ${escapeOsHtml(err.message)}
+                </div>
+            `;
+        }
     }
 
     document.addEventListener("DOMContentLoaded", () => {
