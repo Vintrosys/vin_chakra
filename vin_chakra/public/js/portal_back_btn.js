@@ -59,14 +59,8 @@ document.addEventListener("DOMContentLoaded", () => {
                         btn.style.position = 'static';
                         btn.style.boxShadow = 'none';
                         headerRight.insertBefore(btn, headerRight.firstChild);
-                    } else {
-                        btn.style.position = 'fixed';
-                        btn.style.top = '16px';
-                        btn.style.right = '280px';
-                        btn.style.zIndex = '9999';
-                        btn.style.boxShadow = '0 2px 8px rgba(0,0,0,0.1)';
-                        document.body.appendChild(btn);
                     }
+                    // Otherwise wait for the Vue SPA header to finish mounting on the next tick
                 }
             }
         } else {

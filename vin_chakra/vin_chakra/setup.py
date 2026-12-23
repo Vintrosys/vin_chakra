@@ -1,4 +1,5 @@
 import frappe
+from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
 def create_chief_technician_role():
 	if not frappe.db.exists("Role", "Chief Technician"):
@@ -49,6 +50,50 @@ def configure_hr_settings():
 		frappe.db.commit()
 		print("HR Settings configured with geolocation tracking enabled.")
 
+def ensure_outsourcing_setup():
+	"""Create the Outsourcing Charges Item and Sales Invoice outsourcing fields if missing."""
+	if frappe.db.exists("DocType", "Item") and not frappe.db.exists("Item", "Outsourcing Charges"):
+		item_group = "Services" if frappe.db.exists("Item Group", "Services") else "All Item Groups"
+		item = frappe.get_doc({
+			"doctype": "Item",
+			"item_code": "Outsourcing Charges",
+			"item_name": "Outsourcing Charges",
+			"item_group": item_group,
+			"stock_uom": "Nos",
+			"is_stock_item": 0,
+			"gst_hsn_code": "998719",
+		})
+		item.insert(ignore_permissions=True)
+		frappe.db.commit()
+		print("Item 'Outsourcing Charges' created successfully.")
+
+	if frappe.db.exists("DocType", "Sales Invoice"):
+		create_custom_fields({
+			"Sales Invoice": [
+				{
+					"fieldname": "custom_outstanding_charges",
+					"fieldtype": "Currency",
+					"label": "Outstanding charges",
+					"insert_after": "custom_upi_qr_code",
+				},
+				{
+					"fieldname": "custom_outsource_tab",
+					"fieldtype": "Tab Break",
+					"label": "Outsource",
+					"insert_after": "is_discounted",
+				},
+				{
+					"fieldname": "custom_outsource_html",
+					"fieldtype": "HTML",
+					"label": "Outsource Details",
+					"insert_after": "custom_outsource_tab",
+				},
+			]
+		}, update=False)
+		frappe.db.commit()
+		print("Sales Invoice outsourcing custom fields verified.")
+
+
 def run_setup():
 	print("Starting post-install/migrate setup for Vin Chakra...")
 
@@ -66,5 +111,10 @@ def run_setup():
 		configure_hr_settings()
 	except Exception as e:
 		frappe.log_error(message=f"Setup HR Settings Error: {e}", title="Vin Chakra Setup Error")
+
+	try:
+		ensure_outsourcing_setup()
+	except Exception as e:
+		frappe.log_error(message=f"Setup Outsourcing Error: {e}", title="Vin Chakra Setup Error")
 
 	print("Vin Chakra setup execution complete.")

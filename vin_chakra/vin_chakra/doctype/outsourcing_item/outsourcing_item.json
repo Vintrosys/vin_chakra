@@ -1,0 +1,241 @@
+{
+ "actions": [],
+ "creation": "2026-12-15 10:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "hd_ticket",
+  "ticket_date",
+  "customer",
+  "customer_name",
+  "customer_mobile",
+  "secondary_phone",
+  "column_break_customer",
+  "branch",
+  "address",
+  "city_district",
+  "state",
+  "required_spares",
+  "machine_section",
+  "machine",
+  "machine_name",
+  "model_no",
+  "column_break_machine",
+  "machine_brand",
+  "machine_problem",
+  "part_section",
+  "outstanding_item",
+  "serial_no",
+  "column_break_part",
+  "problem_description",
+  "return_section",
+  "item_status",
+  "returned_date",
+  "column_break_return",
+  "repair_cost",
+  "remarks"
+ ],
+ "fields": [
+  {
+   "fieldname": "hd_ticket",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "HD Ticket",
+   "options": "HD Ticket",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fetch_from": "hd_ticket.custom_date",
+   "fieldname": "ticket_date",
+   "fieldtype": "Date",
+   "label": "Ticket Date",
+   "read_only": 1
+  },
+  {
+   "fetch_from": "hd_ticket.customer",
+   "fieldname": "customer",
+   "fieldtype": "Link",
+   "label": "Customer",
+   "options": "Customer",
+   "read_only": 1
+  },
+  {
+   "fetch_from": "hd_ticket.custom_customer_name",
+   "fieldname": "customer_name",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Customer Name",
+   "read_only": 1
+  },
+  {
+   "fetch_from": "hd_ticket.custom_customer_mobile_number",
+   "fieldname": "customer_mobile",
+   "fieldtype": "Data",
+   "label": "Customer Mobile",
+   "read_only": 1
+  },
+  {
+   "fetch_from": "hd_ticket.custom__secondary_phone_number",
+   "fieldname": "secondary_phone",
+   "fieldtype": "Data",
+   "label": "Secondary Phone",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_customer",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fetch_from": "hd_ticket.custom_branch",
+   "fieldname": "branch",
+   "fieldtype": "Data",
+   "label": "Branch",
+   "read_only": 1
+  },
+  {
+   "fetch_from": "hd_ticket.custom_address",
+   "fieldname": "address",
+   "fieldtype": "Small Text",
+   "label": "Address",
+   "read_only": 1
+  },
+  {
+   "fetch_from": "hd_ticket.custom_city__district_",
+   "fieldname": "city_district",
+   "fieldtype": "Data",
+   "label": "City / District",
+   "read_only": 1
+  },
+  {
+   "fetch_from": "hd_ticket.custom_state",
+   "fieldname": "state",
+   "fieldtype": "Data",
+   "label": "State",
+   "read_only": 1
+  },
+  {
+   "fetch_from": "hd_ticket.custom_required_spares",
+   "fieldname": "required_spares",
+   "fieldtype": "Data",
+   "label": "Required Spares",
+   "read_only": 1
+  },
+  {
+   "fieldname": "machine_section",
+   "fieldtype": "Section Break",
+   "label": "Machine"
+  },
+  {
+   "description": "One of the ticket's machines. Filled in automatically when the ticket has only one.",
+   "fieldname": "machine",
+   "fieldtype": "Link",
+   "label": "Machine",
+   "options": "Item"
+  },
+  {
+   "fieldname": "machine_name",
+   "fieldtype": "Data",
+   "label": "Machine Name"
+  },
+  {
+   "fieldname": "model_no",
+   "fieldtype": "Data",
+   "label": "Model No"
+  },
+  {
+   "fieldname": "column_break_machine",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "machine_brand",
+   "fieldtype": "Data",
+   "label": "Machine Brand"
+  },
+  {
+   "fieldname": "machine_problem",
+   "fieldtype": "Data",
+   "label": "Machine Problem"
+  },
+  {
+   "fieldname": "part_section",
+   "fieldtype": "Section Break",
+   "label": "Part Given to Vendor"
+  },
+  {
+   "fieldname": "outstanding_item",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Item (Control Unit)",
+   "options": "Outstanding Items",
+   "reqd": 1
+  },
+  {
+   "fieldname": "serial_no",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Serial No",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "column_break_part",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "problem_description",
+   "fieldtype": "Small Text",
+   "label": "Problem Description"
+  },
+  {
+   "fieldname": "return_section",
+   "fieldtype": "Section Break",
+   "label": "Return from Vendor"
+  },
+  {
+   "default": "Sent to Vendor",
+   "fieldname": "item_status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Item Status",
+   "options": "Sent to Vendor\nReceived Back\nNot Repairable",
+   "reqd": 1
+  },
+  {
+   "depends_on": "eval:doc.item_status !== \"Sent to Vendor\"",
+   "fieldname": "returned_date",
+   "fieldtype": "Date",
+   "label": "Returned Date"
+  },
+  {
+   "fieldname": "column_break_return",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "repair_cost",
+   "fieldtype": "Currency",
+   "in_list_view": 1,
+   "label": "Repair Cost",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "remarks",
+   "fieldtype": "Data",
+   "label": "Remarks"
+  }
+ ],
+ "grid_page_length": 50,
+ "istable": 1,
+ "links": [],
+ "modified": "2026-12-15 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "vin_chakra",
+ "name": "Outsourcing Item",
+ "owner": "Administrator",
+ "permissions": [],
+ "row_format": "Dynamic",
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": []
+}

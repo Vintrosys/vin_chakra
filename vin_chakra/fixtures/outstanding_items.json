@@ -1,0 +1,83 @@
+[
+ {
+  "description": null,
+  "disabled": 0,
+  "docstatus": 0,
+  "doctype": "Outstanding Items",
+  "item_name": "Control Box",
+  "modified": "2026-12-15 10:00:00.000000",
+  "name": "Control Box"
+ },
+ {
+  "description": null,
+  "disabled": 0,
+  "docstatus": 0,
+  "doctype": "Outstanding Items",
+  "item_name": "Motor",
+  "modified": "2026-12-15 10:00:00.000000",
+  "name": "Motor"
+ },
+ {
+  "description": null,
+  "disabled": 0,
+  "docstatus": 0,
+  "doctype": "Outstanding Items",
+  "item_name": "Pedal sensor",
+  "modified": "2026-12-15 10:00:00.000000",
+  "name": "Pedal sensor"
+ },
+ {
+  "description": null,
+  "disabled": 0,
+  "docstatus": 0,
+  "doctype": "Outstanding Items",
+  "item_name": "Display Panel",
+  "modified": "2026-12-15 10:00:00.000000",
+  "name": "Display Panel"
+ },
+ {
+  "description": null,
+  "disabled": 0,
+  "docstatus": 0,
+  "doctype": "Outstanding Items",
+  "item_name": "Sewing Machine",
+  "modified": "2026-12-15 10:00:00.000000",
+  "name": "Sewing Machine"
+ },
+ {
+  "description": null,
+  "disabled": 0,
+  "docstatus": 0,
+  "doctype": "Outstanding Items",
+  "item_name": "Main Pcb",
+  "modified": "2026-12-15 10:00:00.000000",
+  "name": "Main Pcb"
+ },
+ {
+  "description": null,
+  "disabled": 0,
+  "docstatus": 0,
+  "doctype": "Outstanding Items",
+  "item_name": "SDC Pcb",
+  "modified": "2026-12-15 10:00:00.000000",
+  "name": "SDC Pcb"
+ },
+ {
+  "description": null,
+  "disabled": 0,
+  "docstatus": 0,
+  "doctype": "Outstanding Items",
+  "item_name": "CTL Pcb",
+  "modified": "2026-12-15 10:00:00.000000",
+  "name": "CTL Pcb"
+ },
+ {
+  "description": null,
+  "disabled": 0,
+  "docstatus": 0,
+  "doctype": "Outstanding Items",
+  "item_name": "Vacuum Motor",
+  "modified": "2026-12-15 10:00:00.000000",
+  "name": "Vacuum Motor"
+ }
+]
