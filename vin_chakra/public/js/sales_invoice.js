@@ -110,6 +110,10 @@ frappe.ui.form.on("Sales Invoice", {
 
 		toggle_service_charges(frm);
 		render_apply_button(frm);
+		render_outstanding_apply_button(frm);
+		load_ticket_outsourcing(frm, {
+			auto_fill_charges: frm.is_new() && !flt(frm.doc.custom_outstanding_charges)
+		});
 
 		if (is_service_job(frm)) {
 			frm.add_custom_button(__("Apply Service Charge"), function () {
@@ -128,12 +132,21 @@ frappe.ui.form.on("Sales Invoice", {
 	// ─── ONLOAD_POST_RENDER ────────────────────────────────────────────────────
 	onload_post_render(frm) {
 		render_apply_button(frm);
+		render_outstanding_apply_button(frm);
 	},
 
 	// ─── FIELD EVENTS ──────────────────────────────────────────────────────────
+	custom_hd_ticket(frm) {
+		load_ticket_outsourcing(frm, { auto_fill_charges: frm.doc.docstatus === 0 });
+	},
+
 	custom_nature_of_job(frm) {
 		toggle_service_charges(frm);
 		render_apply_button(frm);
+		render_outstanding_apply_button(frm);
+		load_ticket_outsourcing(frm, {
+			auto_fill_charges: frm.is_new() && !flt(frm.doc.custom_outstanding_charges)
+		});
 		update_service_charges_from_machines(frm);
 
 		// Installation invoices carry no GST and no mode of payment: clear any values set earlier
@@ -665,5 +678,286 @@ function _show_send_invoice_dialog(frm) {
 			});
 			d.show();
 		}
+	});
+}
+
+// ─── OUTSOURCING TAB & OUTSTANDING CHARGES ────────────────────────────────────
+
+const OUTSOURCING_STATUS_COLORS = {
+	"Sent to Vendor": { bg: "#fff7ed", fg: "#c2410c", border: "#fed7aa" },
+	"Partially Received": { bg: "#eff6ff", fg: "#1d4ed8", border: "#bfdbfe" },
+	"Completed": { bg: "#f0fdf4", fg: "#15803d", border: "#bbf7d0" },
+	"Received Back": { bg: "#f0fdf4", fg: "#15803d", border: "#bbf7d0" },
+	"Not Repairable": { bg: "#fef2f2", fg: "#b91c1c", border: "#fecaca" },
+};
+
+function _apply_charge_item_row(frm, { item_code, charge_amount, match_fn, label }) {
+	if (!frm || !frm.doc) return;
+	if (!frm.doc.items) frm.doc.items = [];
+
+	let existing = (frm.doc.items || []).find(match_fn);
+	if (existing) {
+		frappe.model.set_value(existing.doctype, existing.name, "rate", charge_amount);
+		frappe.model.set_value(existing.doctype, existing.name, "amount", (flt(existing.qty) || 1) * charge_amount);
+		if (!existing.uom) frappe.model.set_value(existing.doctype, existing.name, "uom", "Nos");
+		if (!existing.income_account) frappe.model.set_value(existing.doctype, existing.name, "income_account", "Service - SCSS");
+		if (!existing.conversion_factor) frappe.model.set_value(existing.doctype, existing.name, "conversion_factor", 1);
+	} else {
+		let row = frm.add_child("items");
+		row.item_code = item_code;
+		row.item_name = item_code;
+		row.qty = 1;
+		row.rate = charge_amount;
+		row.amount = charge_amount;
+		row.uom = "Nos";
+		row.conversion_factor = 1;
+		row.income_account = "Service - SCSS";
+	}
+
+	frm.refresh_field("items");
+	if (frm.doc.items && frm.doc.items.length) {
+		frm.script_manager.trigger("items_add", frm.doc.items[0].doctype, frm.doc.items[0].name);
+	}
+	if (frm.cscript && frm.cscript.calculate_taxes_and_totals) {
+		frm.cscript.calculate_taxes_and_totals(frm.doc);
+	}
+
+	frappe.show_alert({
+		message: __("Applied {0} ({1}) to Items table", [label, format_currency(charge_amount)]),
+		indicator: "green"
+	});
+}
+
+function apply_outstanding_charges_to_items(frm) {
+	let charge_amount = flt(frm.doc.custom_outstanding_charges) || 0;
+	_apply_charge_item_row(frm, {
+		item_code: "Outsourcing Charges",
+		charge_amount,
+		match_fn: (item) => (item.item_code || "").toLowerCase() === "outsourcing charges",
+		label: __("Outsourcing Charges"),
+	});
+	render_outsourcing_indicator(frm, frm._outsourcing_records || [], frm._outsourcing_total || 0);
+}
+
+function render_outstanding_apply_button(frm) {
+	if (!frm.fields_dict.custom_outstanding_charges) return;
+	let $wrapper = frm.fields_dict.custom_outstanding_charges.$wrapper;
+	if (!$wrapper || $wrapper.find(".btn-apply-outstanding-charge").length) return;
+
+	let $btn = $(`
+		<button type="button" class="btn btn-xs btn-primary btn-apply-outstanding-charge ml-2"
+			style="margin-top:3px; padding:4px 12px; font-weight:600; white-space:nowrap;">
+			Apply
+		</button>
+	`);
+
+	$btn.on("click", function (e) {
+		e.preventDefault();
+		apply_outstanding_charges_to_items(frm);
+	});
+
+	let $inp = $wrapper.find(".control-input-wrapper");
+	if ($inp.length) {
+		$inp.css({ display: "flex", "align-items": "center" }).append($btn);
+	}
+}
+
+function load_ticket_outsourcing(frm, { auto_fill_charges = false } = {}) {
+	let ticket = frm.doc.custom_hd_ticket;
+	if (!ticket) {
+		frm._outsourcing_records = [];
+		frm._outsourcing_total = 0;
+		render_outsource_tab(frm, []);
+		render_outsourcing_indicator(frm, [], 0);
+		return;
+	}
+
+	frappe.call({
+		method: "vin_chakra.vin_chakra.doctype.outsourcing.outsourcing.get_ticket_outsourcing",
+		args: { ticket_name: ticket },
+		callback(r) {
+			if (frm.doc.custom_hd_ticket !== ticket) return;
+			let records = r.message || [];
+			let total = records.reduce(
+				(sum, rec) => sum + (rec.items || []).reduce((s, it) => s + flt(it.repair_cost), 0),
+				0
+			);
+			frm._outsourcing_records = records;
+			frm._outsourcing_total = total;
+
+			if (auto_fill_charges && frm.doc.docstatus === 0 && frm.fields_dict.custom_outstanding_charges) {
+				if (flt(frm.doc.custom_outstanding_charges) !== flt(total)) {
+					frm.set_value("custom_outstanding_charges", total);
+				}
+			}
+
+			render_outsource_tab(frm, records);
+			render_outsourcing_indicator(frm, records, total);
+		}
+	});
+}
+
+function render_outsourcing_indicator(frm, records, total) {
+	if (!frm.fields_dict.custom_outstanding_charges) return;
+	let $wrapper = frm.fields_dict.custom_outstanding_charges.$wrapper;
+	if (!$wrapper) return;
+
+	$wrapper.find(".vc-outsourcing-indicator").remove();
+	if (!frm.doc.custom_hd_ticket) return;
+
+	let vendor_count = records.length;
+	let item_count = records.reduce((sum, r) => sum + (r.items || []).length, 0);
+	let pending_count = records.reduce(
+		(sum, r) => sum + (r.items || []).filter((it) => it.item_status === "Sent to Vendor").length,
+		0
+	);
+	let applied = (frm.doc.items || []).some(
+		(item) => (item.item_code || "").toLowerCase() === "outsourcing charges"
+	);
+
+	let status_color = !vendor_count ? "#64748b" : pending_count > 0 ? "#c2410c" : "#15803d";
+	let status_bg = !vendor_count ? "#f8fafc" : pending_count > 0 ? "#fff7ed" : "#f0fdf4";
+	let status_border = !vendor_count ? "#e2e8f0" : pending_count > 0 ? "#fed7aa" : "#bbf7d0";
+
+	let summary = vendor_count
+		? `${vendor_count} ${vendor_count === 1 ? __("vendor") : __("vendors")} · ${item_count} ${item_count === 1 ? __("item") : __("items")} · ${format_currency(total)}`
+		: __("No outsourcing records for this ticket");
+
+	let pending_badge = pending_count > 0
+		? `<span style="margin-left:6px; padding:1px 6px; border-radius:999px; font-size:11px; font-weight:600; background:#ffedd5; color:#c2410c;">${pending_count} ${__("Pending")}</span>`
+		: vendor_count
+			? `<span style="margin-left:6px; padding:1px 6px; border-radius:999px; font-size:11px; font-weight:600; background:#dcfce7; color:#15803d;">${__("Completed")}</span>`
+			: "";
+
+	let applied_badge = applied
+		? `<span style="margin-left:6px; padding:1px 6px; border-radius:999px; font-size:11px; font-weight:600; background:#dbeafe; color:#1d4ed8;">✓ ${__("Applied")}</span>`
+		: "";
+
+	let $ind = $(`
+		<div class="vc-outsourcing-indicator" style="margin-top:6px; padding:5px 9px; border-radius:6px; font-size:12px; display:inline-flex; align-items:center; flex-wrap:wrap; background:${status_bg}; color:${status_color}; border:1px solid ${status_border};">
+			<span>🔧 ${summary}</span>${pending_badge}${applied_badge}
+		</div>
+	`);
+
+	$wrapper.append($ind);
+}
+
+function _status_pill(status) {
+	let c = OUTSOURCING_STATUS_COLORS[status] || { bg: "#f1f5f9", fg: "#334155", border: "#cbd5e1" };
+	return `<span style="display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; background:${c.bg}; color:${c.fg}; border:1px solid ${c.border};">${frappe.utils.escape_html(status || "")}</span>`;
+}
+
+function render_outsource_tab(frm, records) {
+	if (!frm.fields_dict.custom_outsource_html) return;
+	let $wrapper = frm.fields_dict.custom_outsource_html.$wrapper;
+	if (!$wrapper) return;
+
+	if (!frm.doc.custom_hd_ticket) {
+		$wrapper.html(`<div class="text-muted" style="padding:24px 0;">${__("Link an HD Ticket to view outsourcing details.")}</div>`);
+		return;
+	}
+
+	if (!records || !records.length) {
+		$wrapper.html(`<div class="text-muted" style="padding:24px 0;">${__("No outsourcing records found for ticket {0}.", [frappe.utils.escape_html(frm.doc.custom_hd_ticket)])}</div>`);
+		return;
+	}
+
+	let vendor_buttons = records.map((rec, idx) => {
+		let rec_total = (rec.items || []).reduce((s, it) => s + flt(it.repair_cost), 0);
+		let item_count = (rec.items || []).length;
+		return `
+			<button type="button" class="vc-vendor-card" data-idx="${idx}"
+				style="text-align:left; padding:10px 14px; border-radius:8px; border:1px solid #cbd5e1; background:#fff; cursor:pointer; min-width:210px; transition:all 0.15s ease;">
+				<div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:4px;">
+					<strong style="font-size:14px; color:#0f172a;">${frappe.utils.escape_html(rec.vendor_name || __("Unnamed Vendor"))}</strong>
+					${_status_pill(rec.status)}
+				</div>
+				<div style="font-size:12px; color:#64748b;">
+					${item_count} ${item_count === 1 ? __("item") : __("items")} · ${format_currency(rec_total)}
+				</div>
+			</button>
+		`;
+	}).join("");
+
+	$wrapper.html(`
+		<div style="padding:8px 0;">
+			<div style="font-size:12px; font-weight:600; color:#475569; margin-bottom:8px; text-transform:uppercase; letter-spacing:0.03em;">
+				${__("Outsourced Vendors for Ticket")} ${frappe.utils.escape_html(frm.doc.custom_hd_ticket)}
+			</div>
+			<div class="vc-vendor-list" style="display:flex; flex-wrap:wrap; gap:10px; margin-bottom:16px;">
+				${vendor_buttons}
+			</div>
+			<div class="vc-vendor-detail"></div>
+		</div>
+	`);
+
+	$wrapper.find(".vc-vendor-card").on("click", function () {
+		let idx = parseInt($(this).attr("data-idx"), 10);
+		let rec = records[idx];
+		if (!rec) return;
+
+		$wrapper.find(".vc-vendor-card").css({ borderColor: "#cbd5e1", background: "#fff", boxShadow: "none" });
+		$(this).css({ borderColor: "#2563eb", background: "#eff6ff", boxShadow: "0 0 0 2px rgba(37,99,235,0.15)" });
+
+		let rec_total = (rec.items || []).reduce((s, it) => s + flt(it.repair_cost), 0);
+		let rows_html = (rec.items || []).map((it, i) => `
+			<tr>
+				<td style="padding:8px; border-bottom:1px solid #e2e8f0;">${i + 1}</td>
+				<td style="padding:8px; border-bottom:1px solid #e2e8f0; font-weight:500;">${frappe.utils.escape_html(it.outstanding_item || "-")}</td>
+				<td style="padding:8px; border-bottom:1px solid #e2e8f0;">${frappe.utils.escape_html(it.serial_no || "-")}</td>
+				<td style="padding:8px; border-bottom:1px solid #e2e8f0;">${frappe.utils.escape_html([it.machine_name, it.model_no].filter(Boolean).join(" - ") || "-")}</td>
+				<td style="padding:8px; border-bottom:1px solid #e2e8f0;">${frappe.utils.escape_html(it.problem_description || it.machine_problem || "-")}</td>
+				<td style="padding:8px; border-bottom:1px solid #e2e8f0;">${_status_pill(it.item_status)}</td>
+				<td style="padding:8px; border-bottom:1px solid #e2e8f0;">${it.returned_date ? frappe.datetime.str_to_user(it.returned_date) : "-"}</td>
+				<td style="padding:8px; border-bottom:1px solid #e2e8f0; text-align:right; font-weight:600;">${format_currency(flt(it.repair_cost))}</td>
+			</tr>
+		`).join("");
+
+		let cr_copy_html = rec.cr_copy
+			? `<a href="${frappe.utils.escape_html(rec.cr_copy)}" target="_blank" rel="noopener">${__("View Attachment")}</a>`
+			: "-";
+
+		$wrapper.find(".vc-vendor-detail").html(`
+			<div style="border:1px solid #e2e8f0; border-radius:10px; background:#fff; overflow:hidden;">
+				<div style="padding:12px 16px; background:#f8fafc; border-bottom:1px solid #e2e8f0; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+					<div>
+						<span style="font-size:15px; font-weight:700; color:#0f172a;">${frappe.utils.escape_html(rec.vendor_name || "")}</span>
+						<a href="/app/outsourcing/${encodeURIComponent(rec.name)}" target="_blank" style="margin-left:8px; font-size:12px;">(${frappe.utils.escape_html(rec.name)})</a>
+					</div>
+					<div>${_status_pill(rec.status)}</div>
+				</div>
+				<div style="padding:14px 16px; display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:12px; border-bottom:1px solid #e2e8f0; font-size:12px;">
+					<div><div style="color:#64748b;">${__("Sent Date")}</div><div style="font-weight:600;">${rec.outsourcing_date ? frappe.datetime.str_to_user(rec.outsourcing_date) : "-"}</div></div>
+					<div><div style="color:#64748b;">${__("Expected Return Date")}</div><div style="font-weight:600;">${rec.expected_return_date ? frappe.datetime.str_to_user(rec.expected_return_date) : "-"}</div></div>
+					<div><div style="color:#64748b;">${__("Vendor Contact")}</div><div style="font-weight:600;">${frappe.utils.escape_html(rec.vendor_contact_no || "-")}</div></div>
+					<div><div style="color:#64748b;">${__("CR / Bill No")}</div><div style="font-weight:600;">${frappe.utils.escape_html(rec.cr_bill_no || "-")}</div></div>
+					<div><div style="color:#64748b;">${__("CR / Bill Date")}</div><div style="font-weight:600;">${rec.cr_bill_date ? frappe.datetime.str_to_user(rec.cr_bill_date) : "-"}</div></div>
+					<div><div style="color:#64748b;">${__("CR Copy")}</div><div style="font-weight:600;">${cr_copy_html}</div></div>
+				</div>
+				<div style="overflow-x:auto;">
+					<table style="width:100%; border-collapse:collapse; font-size:12px;">
+						<thead>
+							<tr style="background:#f8fafc; color:#475569; text-align:left;">
+								<th style="padding:8px; border-bottom:1px solid #e2e8f0;">#</th>
+								<th style="padding:8px; border-bottom:1px solid #e2e8f0;">${__("Item (Control Unit)")}</th>
+								<th style="padding:8px; border-bottom:1px solid #e2e8f0;">${__("Serial No")}</th>
+								<th style="padding:8px; border-bottom:1px solid #e2e8f0;">${__("Machine")}</th>
+								<th style="padding:8px; border-bottom:1px solid #e2e8f0;">${__("Problem")}</th>
+								<th style="padding:8px; border-bottom:1px solid #e2e8f0;">${__("Status")}</th>
+								<th style="padding:8px; border-bottom:1px solid #e2e8f0;">${__("Returned Date")}</th>
+								<th style="padding:8px; border-bottom:1px solid #e2e8f0; text-align:right;">${__("Repair Cost")}</th>
+							</tr>
+						</thead>
+						<tbody>${rows_html}</tbody>
+						<tfoot>
+							<tr style="background:#f8fafc; font-weight:700;">
+								<td colspan="7" style="padding:8px; text-align:right;">${__("Total Repair Cost")}</td>
+								<td style="padding:8px; text-align:right;">${format_currency(rec_total)}</td>
+							</tr>
+						</tfoot>
+					</table>
+				</div>
+			</div>
+		`);
 	});
 }
