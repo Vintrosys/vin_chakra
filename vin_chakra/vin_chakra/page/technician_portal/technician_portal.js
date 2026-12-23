@@ -1,17 +1,21 @@
-frappe.pages['technician-portal'].on_page_load = function (wrapper) {
-    wrapper._dashboard = new TechnicianPortal(wrapper);
-};
+// This file is also the File and Expense Claim forms' script (hooks.py doctype_js, see the end),
+// where there is no Technician Portal page: the page is set up only when it exists.
+if (frappe.pages['technician-portal']) {
+    frappe.pages['technician-portal'].on_page_load = function (wrapper) {
+        wrapper._dashboard = new TechnicianPortal(wrapper);
+    };
 
-frappe.pages['technician-portal'].on_page_show = function (wrapper) {
-    if (wrapper._dashboard) {
-        wrapper._dashboard.read_url_params();
-        wrapper._dashboard.sync_ui_from_state();
-        wrapper._dashboard.render_view_structure();
-        wrapper._dashboard.fetch_day_attendance_status();
-        wrapper._dashboard.load_target_summary();
-        wrapper._dashboard.load_data();
-    }
-};
+    frappe.pages['technician-portal'].on_page_show = function (wrapper) {
+        if (wrapper._dashboard) {
+            wrapper._dashboard.read_url_params();
+            wrapper._dashboard.sync_ui_from_state();
+            wrapper._dashboard.render_view_structure();
+            wrapper._dashboard.fetch_day_attendance_status();
+            wrapper._dashboard.load_target_summary();
+            wrapper._dashboard.load_data();
+        }
+    };
+}
 
 function getLocationSafe(hardTimeoutMs = 15000) {
     const attempt = (retryCount = 0) => {
@@ -2355,11 +2359,76 @@ class TechnicianExpenseClaim {
         // This ticket's own Save, once it has changes; a submitted claim can't be changed
         this.$footer.html(`
             <div class="tp-ec-notice" role="status"></div>
+            ${this.bills_html()}
             <div class="tp-ec-totals">
                 <div class="tp-ec-total-line"><span>${__("Total")}</span><b class="tp-ec-total"></b></div>
             </div>
             <div class="tp-ec-actions">${share(false)}${this.is_locked() ? "" : save(this.save_blocked())}</div>
         `);
+    }
+
+    // Bills / receipts, above Total: the claim's ZIP (one per claim, see upload_expense_claim_bills)
+    // and Add files. Files can be added once the claim is saved.
+    bills_html() {
+        let esc = this.esc, bills = this.data && this.data.bills;
+        let claim = this.data && this.data.claim;
+        let file = bills
+            ? `<a href="${esc(bills.view_url)}" target="_blank" rel="noopener">${frappe.utils.icon("file", "sm")} ${esc(bills.file_name)}</a>
+               <span class="text-muted">(${(bills.file_size / 1048576).toFixed(1)} MB · ${esc(bills.in_file_list
+                   ? __("deleted automatically on {0}", [frappe.datetime.str_to_user(bills.delete_on)])
+                   : __("goes to the File list when the claim is approved"))})</span>`
+            : `<span class="text-muted">${esc(__("No bills attached"))}</span>`;
+        // Not claimed yet: the chosen files wait here and are uploaded right after Save
+        let pending = (this.pending_bills || {})[this.ticket] || [];
+        if (!bills && pending.length) {
+            file = `<span>${esc(__("{0} file(s) chosen · attached when you Save", [pending.length]))}</span>
+                    <a href="#" class="tp-ec-bills-clear text-muted">${__("Remove")}</a>`;
+        }
+        let add = claim && claim.legacy
+            ? ""
+            : `<label class="btn btn-default btn-xs tp-ec-bills-add" style="margin:0;">${frappe.utils.icon("upload", "sm")} ${__("Add files")}
+                   <input type="file" class="tp-ec-bills-input" multiple hidden></label>`;
+        return `
+            <div class="tp-ec-bills" style="display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; font-size:12px; margin-bottom:6px;">
+                <b>${__("Bills / receipts")}</b> ${file} ${add}
+            </div>`;
+    }
+
+    // Upload the chosen files; the server zips them (with any already attached) into the claim's ZIP
+    async upload_bills(files) {
+        files = Array.from(files || []);
+        if (!files.length || !this.data || this.uploading) return;
+        let max = 25 * 1024 * 1024;
+        if (files.reduce((sum, f) => sum + f.size, 0) > max) {
+            this.notice("error", __("These files come to more than 25 MB. Please choose fewer or smaller files."));
+            return;
+        }
+        let form = new FormData();
+        form.append("ticket", this.ticket);
+        files.forEach((f) => form.append("files", f, f.name));
+        this.uploading = true;
+        let $add = this.$footer.find(".tp-ec-bills-add").addClass("disabled");
+        this.notice("info", __("Uploading {0} file(s)...", [files.length]));
+        try {
+            let res = await fetch(`/api/method/${TP_EXPENSE_API}upload_expense_claim_bills`, {
+                method: "POST",
+                headers: { "X-Frappe-CSRF-Token": frappe.csrf_token, Accept: "application/json" },
+                body: form,
+            });
+            if (!res.ok) throw new Error(await this.error_message(res));
+            let bills = (await res.json()).message;
+            if (this.data) this.data.bills = bills;
+            if (this.screen === "ticket") {
+                this.render_footer();
+                this.on_form_change(false);  // fills Total and the Save button again
+                this.notice("success", __("Bills attached."));
+            }
+        } catch (e) {
+            this.notice("error", e.message || __("The files could not be uploaded."));
+            $add.removeClass("disabled");
+        } finally {
+            this.uploading = false;
+        }
     }
 
     // The ticket's Save is off until the form has changes (and when no Employee can claim)
@@ -2516,6 +2585,11 @@ class TechnicianExpenseClaim {
                     this.stale = false;
                     this.render_ticket();
                     this.notice("success", __("Saved."));
+                    let waiting = (this.pending_bills || {})[ticket];
+                    if (waiting && waiting.length) {
+                        delete this.pending_bills[ticket];
+                        this.upload_bills(waiting);
+                    }
                 } else {
                     this.render_ticket();  // adds the "Not saved: …" banner
                     this.notice("error", message);
@@ -2838,6 +2912,61 @@ class TechnicianExpenseClaim {
         });
 
         this.$footer.on("click", ".tp-ec-share", () => this.export_documents());
+        this.$footer.on("change", ".tp-ec-bills-input", (e) => {
+            let files = Array.from(e.target.files || []);
+            e.target.value = "";  // the same files can be chosen again
+            if (this.data && this.data.claim) {
+                this.upload_bills(files);
+            } else if (files.length) {
+                this.pending_bills = this.pending_bills || {};
+                let all = (this.pending_bills[this.ticket] || []).concat(files);
+                if (all.reduce((sum, f) => sum + f.size, 0) > 25 * 1024 * 1024) {
+                    this.notice("error", __("These files come to more than 25 MB. Please choose fewer or smaller files."));
+                    return;
+                }
+                this.pending_bills[this.ticket] = all;
+                this.render_footer();
+                this.on_form_change(false);
+            }
+        });
+        this.$footer.on("click", ".tp-ec-bills-clear", (e) => {
+            e.preventDefault();
+            delete (this.pending_bills || {})[this.ticket];
+            this.render_footer();
+            this.on_form_change(false);
+        });
         this.$footer.on("click", ".tp-ec-save", () => (this.screen === "list" ? this.save_all() : this.save_ticket()));
     }
 }
+
+// File form (hooks.py doctype_js): Expense Claim bills (bills_<claim>.zip, see
+// upload_expense_claim_bills) are view only. Their URL opens the viewer page, so the
+// Download and Unzip buttons are taken away.
+frappe.ui.form.on("File", {
+    refresh(frm) {
+        let is_bills =
+            frm.doc.attached_to_doctype === "Expense Claim" &&
+            (frm.doc.file_name || "").startsWith("bills_") &&
+            (frm.doc.file_url || "").startsWith("/api/method/");
+        if (is_bills) {
+            frm.remove_custom_button(__("Download"));
+            frm.remove_custom_button(__("Unzip"));
+        }
+    },
+});
+
+// Expense Claim form (hooks.py doctype_js): the bills attachment (bills_<claim>.zip) is shown
+// in the sidebar only to the core team / Administrator (show_bills_attachment on the server).
+frappe.ui.form.on("Expense Claim", {
+    refresh(frm) {
+        let info = frm.get_docinfo && frm.get_docinfo();
+        if ((frm.doc.__onload || {}).can_see_bills || !info || !info.attachments) return;
+        let shown = info.attachments.filter((a) => !(
+            (a.file_name || "").startsWith("bills_") && (a.file_url || "").startsWith("/api/method/")
+        ));
+        if (shown.length !== info.attachments.length) {
+            info.attachments = shown;
+            frm.attachments && frm.attachments.refresh();
+        }
+    },
+});

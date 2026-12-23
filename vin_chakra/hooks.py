@@ -137,11 +137,30 @@ doc_events = {
 		]
 	},
 	"Employee": {
-		"validate": "vin_chakra.vin_chakra.custom.employee.validate_abbr"
+		"validate": "vin_chakra.vin_chakra.custom.employee.validate_abbr",
+		# a core-team member's "Delete Expense Bills After (Months)" becomes the setting for all claims
+		"on_update": [
+			"vin_chakra.vin_chakra.custom.employee.save_bills_keep_months",
+			# a newly ticked core-team member gets the existing Expense Claim bills in the File list
+			"vin_chakra.vin_chakra.page.technician_portal.technician_portal.share_bills_with_core_member"
+		]
 	},
 	"Expense Claim": {
 		"validate": "vin_chakra.technician_api.validate_expense_claim",
-		"on_cancel": "vin_chakra.technician_api.on_cancel_expense_claim"
+		"on_cancel": [
+			"vin_chakra.technician_api.on_cancel_expense_claim",
+			# a cancelled claim leaves the File list; its amendment takes over the bills
+			"vin_chakra.vin_chakra.page.technician_portal.technician_portal.unlist_bills"
+		],
+		"after_insert": "vin_chakra.vin_chakra.page.technician_portal.technician_portal.carry_bills_to_amendment",
+		# a deleted claim's bills are deleted
+		"on_trash": "vin_chakra.vin_chakra.page.technician_portal.technician_portal.remove_bills",
+		# the bills attachment is hidden in the form from everyone but the core team
+		"onload": "vin_chakra.vin_chakra.page.technician_portal.technician_portal.show_bills_attachment",
+		# bills ZIP is in the File list only while the claim is Approved
+		"on_update": "vin_chakra.vin_chakra.page.technician_portal.technician_portal.put_bills_in_file_list",
+		"on_submit": "vin_chakra.vin_chakra.page.technician_portal.technician_portal.put_bills_in_file_list",
+		"on_update_after_submit": "vin_chakra.vin_chakra.page.technician_portal.technician_portal.put_bills_in_file_list"
 	}
 }
 
@@ -150,13 +169,21 @@ doc_events = {
 # Administrator and Agent Managers see all tickets.
 permission_query_conditions = {
 	"HD Ticket": "vin_chakra.vin_chakra.custom.hd_ticket.get_assignee_restricted_ticket_query",
-	"Quotation": "vin_chakra.utils.quotation.quotation_query"
+	"Quotation": "vin_chakra.utils.quotation.quotation_query",
+	# Expense Claim bills ZIPs: core team and Administrator only
+	"File": "vin_chakra.vin_chakra.page.technician_portal.technician_portal.bills_file_query"
+}
+
+has_permission = {
+	"File": "vin_chakra.vin_chakra.page.technician_portal.technician_portal.bills_file_permission"
 }
 
 # Scheduled jobs
 scheduler_events = {
 	"daily": [
-		"vin_chakra.utils.quotation.auto_submit_old_quotations"
+		"vin_chakra.utils.quotation.auto_submit_old_quotations",
+		# bills of approved Expense Claims are deleted the core team's chosen months (default 2) after approval
+		"vin_chakra.vin_chakra.page.technician_portal.technician_portal.delete_old_expense_claim_bills"
 	]
 }
 
@@ -212,7 +239,9 @@ doctype_js = {
     "Item": "public/js/Item.js",
     "Customer": "public/js/Customer.js",
     "Machine Problem": "public/js/machine_problem.js",
-    "Sales Invoice": "public/js/sales_invoice.js"
+    "Sales Invoice": "public/js/sales_invoice.js",
+    "File": "vin_chakra/page/technician_portal/technician_portal.js",  # bills: no Download / Unzip
+    "Expense Claim": "vin_chakra/page/technician_portal/technician_portal.js"  # bills hidden but for the core team
 }
 
 doctype_list_js = {
