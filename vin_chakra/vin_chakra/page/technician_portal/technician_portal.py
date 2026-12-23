@@ -7,6 +7,7 @@ import frappe
 from frappe import _
 from frappe.utils import (
     add_days,
+    add_months,
     cint,
     cstr,
     flt,
@@ -14,6 +15,7 @@ from frappe.utils import (
     get_fullname,
     get_user_date_format,
     getdate,
+    now_datetime,
     today,
 )
 
@@ -289,6 +291,7 @@ def get_ticket_expense_claim(ticket: str, from_date: str | None = None, to_date:
         "to_location_warning": warning,
         "defaults": get_defaults(t, visits, employee),
         "claim": claim_payload(claim),
+        "bills": get_bills_zip(claim.name) if claim else None,
         "cancelled_claim": get_cancelled_claim(employee, ticket),
         "expense_types": get_technician_expense_types(employee.company if employee else None),
         "currency": get_currency(employee),
@@ -321,6 +324,379 @@ def save_expense_claims(claims: str | dict):
             frappe.clear_messages()  # reported per ticket below, not as a dialog
             errors[ticket] = cstr(e) or _("Could not be saved.")
     return {"saved": saved, "errors": errors}
+
+
+# --- Bills / receipts: one ZIP per Expense Claim ------------------------------------------
+# The ZIP is kept in the site's private/expense_claim_bills folder, which is never served as a
+# file. Only once the claim is Approved does it get a File list entry (attached to the claim),
+# and that entry opens view_expense_claim_bills: the bills can be viewed, not downloaded. The
+# months are counted from that entry, i.e. from the approval: as many as the core team chose
+# on the Employee page (employee.get_bills_keep_months, 2 if never chosen).
+
+BILLS_PREFIX = "bills_"  # File list name: bills_<claim>.zip
+MAX_BILLS_ZIP_SIZE = 25 * 1024 * 1024  # 25 MB, also Frappe's upload limit here
+from vin_chakra.vin_chakra.custom.employee import get_bills_keep_months
+
+BILLS_VIEW_METHOD = "vin_chakra.vin_chakra.page.technician_portal.technician_portal.view_expense_claim_bills"
+# Shown inside the viewer; anything else is listed by name only (never sent, so never downloaded)
+VIEWABLE_TYPES = ("image/", "application/pdf")
+
+
+# Who may see the bills ZIPs in the File list: the core team (Employee "Assign to Core Team"
+# ticked) and Administrator. Nobody else, not even the claim's approver.
+BILLS_ADMIN_USERS = ("Administrator",)
+
+
+def can_see_bills(user=None):
+    from vin_chakra.vin_chakra.custom.employee import get_core_assignees
+
+    user = user or frappe.session.user
+    return user in BILLS_ADMIN_USERS or user in get_core_assignees()
+
+
+def is_bills_file(doc):
+    return doc.get("attached_to_doctype") == "Expense Claim" and cstr(doc.get("file_name")).startswith(BILLS_PREFIX)
+
+
+def bills_file_query(user=None):
+    """File list (permission_query_conditions, hooks.py): hide the bills ZIPs from everyone
+    except can_see_bills."""
+    if can_see_bills(user):
+        return ""
+    like = frappe.db.escape(BILLS_PREFIX.replace("_", "\\_") + "%")
+    return f"(ifnull(`tabFile`.`attached_to_doctype`, '') != 'Expense Claim' or `tabFile`.`file_name` not like {like})"
+
+
+def bills_file_permission(doc, ptype=None, user=None, debug=False):
+    """File has_permission (hooks.py): only can_see_bills may open a bills ZIP's File entry."""
+    return can_see_bills(user) if is_bills_file(doc) else True
+
+
+def share_bills_files(users, files=None):
+    """Share bills File entries (all, or the given names) with users, so they see them in the
+    File list even when they can't open the Expense Claim (e.g. a User Permission). Sharing
+    only grants: bills_file_permission still refuses anyone who is not can_see_bills."""
+    from frappe.share import add_docshare
+
+    if files is None:
+        files = frappe.get_all(
+            "File",
+            filters={"attached_to_doctype": "Expense Claim", "file_name": ["like", f"{BILLS_PREFIX}%.zip"]},
+            pluck="name",
+        )
+    for name in files:
+        for user in users:
+            if user != "Administrator":
+                add_docshare("File", name, user, read=1, flags={"ignore_share_permission": True}, notify=0)
+
+
+def share_bills_with_core_member(doc, method=None):
+    """Employee on_update (hooks.py): a newly ticked core-team member gets the existing bills;
+    one who is unticked (or whose user changes) loses them. A share would otherwise still show
+    them, even though bills_file_permission says no."""
+    from vin_chakra.vin_chakra.custom.employee import CORE_TEAM_FIELD
+
+    if not (doc.has_value_changed(CORE_TEAM_FIELD) or doc.has_value_changed("user_id")):
+        return
+    before = doc.get_doc_before_save()
+    old_user = before.get("user_id") if before and before.get(CORE_TEAM_FIELD) else None
+    new_user = doc.get("user_id") if doc.get(CORE_TEAM_FIELD) else None
+    if old_user and old_user != new_user and not can_see_bills(old_user):
+        bills = frappe.get_all(
+            "File",
+            filters={"attached_to_doctype": "Expense Claim", "file_name": ["like", f"{BILLS_PREFIX}%.zip"]},
+            pluck="name",
+        )
+        if bills:
+            frappe.db.delete("DocShare", {"share_doctype": "File", "share_name": ["in", bills], "user": old_user})
+    if new_user:
+        share_bills_files([new_user])
+
+
+def bills_path(claim_name):
+    import os
+
+    folder = frappe.get_site_path("private", "expense_claim_bills")
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, f"{get_safe_bills_name(claim_name)}.zip")
+
+
+def get_safe_bills_name(claim_name):
+    return re.sub(r"[^A-Za-z0-9._-]", "_", cstr(claim_name))
+
+
+def bills_view_url(claim_name):
+    from urllib.parse import urlencode
+
+    return f"/api/method/{BILLS_VIEW_METHOD}?{urlencode({'claim': claim_name})}"
+
+
+def get_bills_file(claim_name):
+    """The claim's File list entry for its bills, or None (not approved yet)."""
+    return frappe.db.get_value(
+        "File",
+        {"attached_to_doctype": "Expense Claim", "attached_to_name": claim_name, "file_name": ["like", f"{BILLS_PREFIX}%.zip"]},
+        ["name", "creation"],
+        as_dict=True,
+    )
+
+
+def get_bills_zip(claim_name):
+    """The claim's bills for the popup, or None."""
+    import os
+
+    path = bills_path(claim_name)
+    if not os.path.exists(path):
+        return None
+    entry = get_bills_file(claim_name)
+    return {
+        "file_name": f"{BILLS_PREFIX}{claim_name}.zip",
+        "file_size": os.path.getsize(path),
+        "view_url": bills_view_url(claim_name),
+        "in_file_list": bool(entry),  # False until the claim is approved
+        "delete_on": add_months(getdate(entry.creation), get_bills_keep_months()) if entry else None,
+    }
+
+
+def put_bills_in_file_list(doc, method=None):
+    """Expense Claim on_update / on_submit (hooks.py): once Approved, the bills ZIP gets its
+    File list entry, attached to the claim. Its creation date starts the months. A claim that
+    is not (or no longer) Approved is taken out of the File list, but its ZIP is kept, so a
+    draft rejected by mistake can still be approved (delete_old_expense_claim_bills)."""
+    import os
+
+    if doc.docstatus == 2 or doc.get("approval_status") != "Approved":
+        return unlist_bills(doc)
+    path = bills_path(doc.name)
+    if not os.path.exists(path) or get_bills_file(doc.name):
+        return
+    entry = frappe.get_doc({
+        "doctype": "File",
+        "file_name": f"{BILLS_PREFIX}{doc.name}.zip",
+        "file_url": bills_view_url(doc.name),  # opens the viewer, never the ZIP itself
+        "attached_to_doctype": "Expense Claim",
+        "attached_to_name": doc.name,
+        "is_private": 1,
+        "file_size": os.path.getsize(path),
+    }).insert(ignore_permissions=True)
+    from vin_chakra.vin_chakra.custom.employee import get_core_assignees
+
+    share_bills_files(set(BILLS_ADMIN_USERS) | set(get_core_assignees()), [entry.name])
+
+
+def unlist_bills(doc, method=None):
+    """Expense Claim on_cancel (hooks.py), and a claim that is not Approved
+    (put_bills_in_file_list): its bills leave the File list. The ZIP is kept: a cancelled
+    claim's amendment takes it over (carry_bills_to_amendment)."""
+    for name in frappe.get_all(
+        "File",
+        filters={"attached_to_doctype": "Expense Claim", "attached_to_name": doc.name, "file_name": ["like", f"{BILLS_PREFIX}%.zip"]},
+        pluck="name",
+    ):
+        frappe.delete_doc("File", name, ignore_permissions=True)
+
+
+def remove_bills(doc, method=None):
+    """Expense Claim on_trash (hooks.py): a deleted claim's bills are deleted, the File list
+    entry now and the ZIP once the delete is saved."""
+    import os
+
+    unlist_bills(doc)
+    path = bills_path(doc.name)
+    if os.path.exists(path):
+        frappe.db.after_commit.add(lambda: os.path.exists(path) and os.remove(path))
+
+
+def carry_bills_to_amendment(doc, method=None):
+    """Expense Claim after_insert (hooks.py): the amendment of a cancelled claim takes over its
+    bills (moved back if the amendment is not saved)."""
+    import os
+
+    if not doc.get("amended_from"):
+        return
+    old, new = bills_path(doc.amended_from), bills_path(doc.name)
+    if os.path.exists(old) and not os.path.exists(new):
+        os.replace(old, new)
+        frappe.db.after_rollback.add(lambda: os.path.exists(new) and not os.path.exists(old) and os.replace(new, old))
+
+
+def show_bills_attachment(doc, method=None):
+    """Expense Claim onload (hooks.py): tells the form whether this user may see the bills
+    attachment; technician_portal.js hides it from everyone else."""
+    doc.set_onload("can_see_bills", can_see_bills())
+
+
+@frappe.whitelist(methods=["POST"])
+def upload_expense_claim_bills(ticket: str):
+    """Add the uploaded files (bill photos, receipts, PDFs…) to the ticket's Expense Claim's ZIP.
+    Files already in it are kept; at most 25 MB. The ZIP goes to the File list when the claim
+    is approved (put_bills_in_file_list). Returns the bills as get_bills_zip does."""
+    import io
+    import os
+    import zipfile
+
+    user = require_login()
+    employee = get_employee(user)
+    get_visited_ticket(user, ticket)  # the user's own ticket
+    claim = get_active_claims(employee, [ticket]).get(ticket)
+    if not claim:
+        frappe.throw(_("Save the Expense Claim first, then attach the bills."))
+    if claim.get("legacy"):
+        frappe.throw(_("Bills can't be attached to this claim here. Please contact HR."))
+    if claim.docstatus == 1 and claim.get("approval_status") == "Rejected":
+        frappe.throw(_("This claim was rejected, so bills can't be attached to it."))
+
+    uploads = frappe.request.files.getlist("files") if frappe.request else []
+    if not uploads:
+        frappe.throw(_("Choose at least one file."))
+
+    path = bills_path(claim.name)
+    buffer, names = io.BytesIO(), set()
+
+    def unique(name):
+        # Two files called "bill.jpg" become "bill.jpg" and "bill (2).jpg"
+        base, ext = os.path.splitext(os.path.basename(cstr(name).replace("\\", "/")) or "file")
+        candidate, n = base + ext, 1
+        while candidate.lower() in names:
+            n += 1
+            candidate = f"{base} ({n}){ext}"
+        names.add(candidate.lower())
+        return candidate
+
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        if os.path.exists(path):
+            with zipfile.ZipFile(path) as previous:
+                for info in previous.infolist():
+                    zf.writestr(unique(info.filename), previous.read(info))
+        for upload in uploads:
+            zf.writestr(unique(upload.filename), upload.stream.read())
+    content = buffer.getvalue()
+    if len(content) > MAX_BILLS_ZIP_SIZE:
+        frappe.throw(
+            _("The bills come to {0} MB, more than the {1} MB allowed for one claim. Please attach fewer or smaller files.").format(
+                round(len(content) / 1048576, 1), MAX_BILLS_ZIP_SIZE // 1048576
+            )
+        )
+
+    temp = f"{path}.{frappe.generate_hash(length=8)}.tmp"
+    with open(temp, "wb") as f:
+        f.write(content)
+    os.replace(temp, path)  # never a half-written ZIP
+
+    entry = get_bills_file(claim.name)
+    if entry:
+        frappe.db.set_value("File", entry.name, "file_size", len(content), update_modified=False)
+    else:
+        put_bills_in_file_list(frappe.get_doc("Expense Claim", claim.name))  # already approved
+    return get_bills_zip(claim.name)
+
+
+@frappe.whitelist(methods=["GET"])
+def view_expense_claim_bills(claim: str, item: str | None = None):
+    """View-only page for a claim's bills (the File list entry opens this): photos and PDFs
+    are shown inline, other files are listed by name. There is no download link, and the ZIP
+    itself is never sent. Viewers: the core team / Administrator and the claim owner."""
+    import mimetypes
+    import os
+    import zipfile
+    from urllib.parse import urlencode
+
+    user = require_login()
+    # The File form's View File adds "?fid=<file>" to the URL, which ends up in claim
+    claim = cstr(claim).split("?")[0]
+    item = item.split("?")[0] if item else item
+    # the core team / Administrator (can_see_bills), or the technician whose claim it is (portal)
+    if not can_see_bills(user):
+        employee = get_employee(user, required=False)
+        if not employee or frappe.db.get_value("Expense Claim", claim, "employee") != employee.name:
+            frappe.throw(_("Only the core team can view these bills."), frappe.PermissionError)
+    path = bills_path(claim)
+    if not os.path.exists(path):
+        frappe.throw(_("No bills are attached to {0}, or they were already deleted.").format(claim))
+
+    with zipfile.ZipFile(path) as zf:
+        members = [i.filename for i in zf.infolist() if not i.is_dir()]
+        kind = lambda n: mimetypes.guess_type(n)[0] or ""
+        viewable = lambda n: kind(n).startswith(VIEWABLE_TYPES)
+
+        if item is not None:
+            if item not in members or not viewable(item):
+                frappe.throw(_("This file can't be viewed."), frappe.PermissionError)
+            frappe.response["type"] = "download"
+            frappe.response["filename"] = item
+            frappe.response["filecontent"] = zf.read(item)
+            frappe.response["content_type"] = kind(item)
+            frappe.response["display_content_as"] = "inline"
+            return
+
+    esc = frappe.utils.escape_html
+    src = lambda n: f"/api/method/{BILLS_VIEW_METHOD}?{urlencode({'claim': claim, 'item': n})}"
+    parts = []
+    for n in members:
+        if kind(n).startswith("image/"):
+            body = f'<img src="{esc(src(n))}" alt="{esc(n)}" draggable="false">'
+        elif kind(n) == "application/pdf":
+            body = f'<iframe src="{esc(src(n))}#toolbar=0&navpanes=0"></iframe>'
+        else:
+            body = f'<p class="muted">{esc(_("This file type can\'t be shown here."))}</p>'
+        parts.append(f'<section><h3>{esc(n)}</h3>{body}</section>')
+    html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>{esc(_("Bills"))} - {esc(claim)}</title>
+<style>
+body {{ font-family: Inter, Arial, sans-serif; margin: 0; padding: 20px; background: #f4f5f7; color: #111;
+       -webkit-user-select: none; user-select: none; }}
+h2 {{ margin: 0 0 16px; }} h3 {{ font-size: 14px; margin: 0 0 8px; }}
+section {{ background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 12px; margin-bottom: 16px; }}
+img {{ max-width: 100%; display: block; pointer-events: none; }}
+iframe {{ width: 100%; height: 80vh; border: 0; }}
+.muted {{ color: #666; }}
+@media print {{ body {{ display: none; }} }}
+</style></head>
+<body oncontextmenu="return false"><h2>{esc(_("Bills"))} · {esc(claim)}</h2>{"".join(parts) or esc(_("No files."))}</body></html>"""
+    frappe.response["type"] = "download"
+    frappe.response["filename"] = "bills.html"
+    frappe.response["filecontent"] = html.encode()
+    frappe.response["content_type"] = "text/html; charset=utf-8"
+    frappe.response["display_content_as"] = "inline"
+
+
+def delete_old_expense_claim_bills():
+    """Daily job (hooks.py), with the core team's months (employee.get_bills_keep_months):
+    - bills put in the File list (approved) longer ago are deleted, File list entry and ZIP;
+    - a ZIP not in the File list (draft never approved, rejected, cancelled without amendment)
+      is deleted when its claim has not changed for that long, or the claim no longer exists."""
+    import os
+
+    cutoff = add_months(now_datetime(), -get_bills_keep_months())
+    for f in frappe.get_all(
+        "File",
+        filters={
+            "attached_to_doctype": "Expense Claim",
+            "file_name": ["like", f"{BILLS_PREFIX}%.zip"],
+            "creation": ["<", cutoff],
+        },
+        fields=["name", "attached_to_name"],
+    ):
+        try:
+            frappe.delete_doc("File", f.name, ignore_permissions=True)
+            frappe.db.commit()  # the ZIP goes only once the entry is gone for good
+            path = bills_path(f.attached_to_name)
+            if os.path.exists(path):
+                os.remove(path)
+        except Exception:
+            frappe.db.rollback()
+            frappe.log_error(title=f"Delete old bills failed: {f.name}", reference_doctype="File", reference_name=f.name)
+
+    folder = os.path.dirname(bills_path("x"))
+    for zip_name in os.listdir(folder):
+        if not zip_name.endswith(".zip"):
+            continue
+        claim = zip_name[: -len(".zip")]
+        try:
+            modified = frappe.db.get_value("Expense Claim", claim, "modified")
+            if (modified is None or modified < cutoff) and not get_bills_file(claim):
+                os.remove(os.path.join(folder, zip_name))
+        except Exception:
+            frappe.log_error(title=f"Delete old bills failed: {zip_name}", reference_doctype="Expense Claim", reference_name=claim)
 
 
 @frappe.whitelist(methods=["POST"])

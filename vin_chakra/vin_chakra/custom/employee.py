@@ -211,3 +211,19 @@ def assign_core_team_on_ticket(doc, method=None):
     if doc.status != "Open" or not doc.allocated_to:
         return
     hand_over_to_technician(doc.reference_type, doc.reference_name, doc.description)
+
+
+BILLS_KEEP_MONTHS_KEY = "vin_chakra_bills_keep_months"
+DEFAULT_BILLS_KEEP_MONTHS = 2
+
+
+def save_bills_keep_months(doc, method=None):
+    """Employee on_update: when a core-team member changes "Delete Expense Bills After (Months)",
+    that value becomes the setting for every Expense Claim (the latest change wins)."""
+    if doc.get(CORE_TEAM_FIELD) and doc.has_value_changed("custom_bills_keep_months"):
+        frappe.db.set_default(BILLS_KEEP_MONTHS_KEY, doc.get("custom_bills_keep_months") or "")
+
+
+def get_bills_keep_months() -> int:
+    """Months the bills of an approved Expense Claim are kept (see save_bills_keep_months)."""
+    return frappe.utils.cint(frappe.db.get_default(BILLS_KEEP_MONTHS_KEY)) or DEFAULT_BILLS_KEEP_MONTHS
