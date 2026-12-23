@@ -434,14 +434,39 @@ def get_expense_claim_print(
     from_date: str | None = None,
     to_date: str | None = None,
 ):
-    """Print: one "Staff Tour Settlement" form per claimed ticket. Never writes."""
+    """Print: the "Technician Expense Claim" sheet, one row per claimed ticket, as shown in
+    the popup (unsaved edits included). Never writes."""
     user = require_login()
     drafts = parse_dict(drafts, _("Unsaved changes"))
     with read_only_transaction():
         employee = get_employee(user, required=False)
         period = None if ticket else get_list_period(from_date, to_date)
         forms = [print_form(v) for v in get_export_sheets(user, employee, ticket, period, drafts)]
-    return {"employee_name": employee.employee_name if employee else get_fullname(user), "forms": forms}
+        claims = [f["claim"] for f in forms if f["claim"]]
+        # Advances HR allocated to these claims
+        advance = sum(flt(c.total_advance_amount) for c in frappe.get_all(
+            "Expense Claim", filters={"name": ["in", claims or [""]]}, fields=["total_advance_amount"]
+        ))
+        company = employee.company if employee else frappe.defaults.get_global_default("company")
+        branch = frappe.db.get_value("Employee", employee.name, "branch") if employee else ""
+    # The list's period; for one ticket, its journey date(s)
+    dates = [getdate(f["journey_date"]) for f in forms if f["journey_date"]]
+    if period:
+        period = [getdate(period[0]), getdate(period[1])]
+    elif dates:
+        period = [min(dates), max(dates)]
+    total = flt(sum(f["total"] for f in forms), 2)
+    return {
+        "employee_name": employee.employee_name if employee else get_fullname(user),
+        "company": company or "",
+        "branch": branch or "",
+        "claims": claims,
+        "period": [formatdate(d) for d in period] if period else [],
+        "forms": forms,
+        "total": total,
+        "advance": flt(advance, 2),
+        "balance": flt(total - advance, 2),
+    }
 
 
 def get_export_sheets(user, employee, ticket, period, drafts):
@@ -479,8 +504,10 @@ def print_form(v):
             others.append(name)
     return {
         "ticket": v["ticket"],
+        "claim": v.get("name") or "",  # the saved Expense Claim, if any
+        "expenses": [{"expense_type": k, "amount": flt(x, 2)} for k, x in type_totals(v["expenses"]).items()],
         "customer_name": v["customer_name"],
-        "journey_date": v.get("journey_date") or v["visit_date"],
+        "journey_date": str(v.get("journey_date") or v["visit_date"]),
         "no_of_days": v.get("no_of_days") or 1,
         "from_location": v.get("from_location") or "",
         "to_location": v.get("to_location") or "",
