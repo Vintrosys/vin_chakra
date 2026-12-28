@@ -1233,6 +1233,7 @@ _PHONE_KEYS = (
 	"number",
 	"from",
 	"sender",
+	"contact",
 	"contact_number",
 	"customer_mobile",
 	"customer_phone",
@@ -1253,7 +1254,7 @@ def _get_phone(lookup: dict) -> str:
 		if "secondary" in key or "alternate" in key:
 			continue
 		if (
-			any(tok in key for tok in ("phone", "mobile", "whatsapp"))
+			any(tok in key for tok in ("phone", "mobile", "whatsapp", "contact"))
 			and isinstance(val, (str, int))
 			and len(_digits(val)) >= 10
 		):
@@ -1302,9 +1303,9 @@ def _is_askeva_sample_test(lookup: dict) -> bool:
 	for key, val in lookup.items():
 		if not isinstance(val, str) or "*" not in val:
 			continue
-		if (key in _PHONE_KEYS or any(tok in key for tok in ("phone", "mobile", "whatsapp"))) and any(
-			ch.isdigit() for ch in val
-		):
+		if (
+			key in _PHONE_KEYS or any(tok in key for tok in ("phone", "mobile", "whatsapp", "contact"))
+		) and any(ch.isdigit() for ch in val):
 			return True
 	return False
 
