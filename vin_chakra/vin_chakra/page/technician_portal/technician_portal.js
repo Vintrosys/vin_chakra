@@ -311,6 +311,7 @@ class TechnicianPortal {
                         <select id="tp-filter-status">
                             <option value="">All Statuses</option>
                             <option value="Open">Open</option>
+                            <option value="WhatsApp">WhatsApp</option>
                             <option value="Working">Working</option>
                             <option value="Pending">Pending</option>
                             <option value="Resolved">Resolved</option>
@@ -1108,12 +1109,14 @@ class TechnicianPortal {
                 checkin_dialog.$wrapper.remove();
             };
 
+            let escPrimary = frappe.utils.escape_html(primary_phone || '');
             let secondary_cards_html = secondary_phones.map((phone_num, idx) => {
+                let escPhone = frappe.utils.escape_html(phone_num || '');
                 return `
-                    <div class="tp-phone-card" data-choice="secondary_list" data-phone="${phone_num}" style="margin-bottom: 10px; padding: 12px; border: 1px solid #e2e8f0; border-radius: 6px; background: #f8fafc; cursor: pointer;">
+                    <div class="tp-phone-card" data-choice="secondary_list" data-phone="${escPhone}" style="margin-bottom: 10px; padding: 12px; border: 1px solid #e2e8f0; border-radius: 6px; background: #f8fafc; cursor: pointer;">
                         <label style="display: flex; align-items: center; gap: 8px; font-weight: 600; cursor: pointer; margin: 0;">
-                            <input type="radio" name="otp_phone_choice" value="secondary_list" data-phone="${phone_num}">
-                            Secondary Mobile (Row ${idx + 2}): <span style="color: var(--tp-primary); font-weight: 700;">${phone_num}</span>
+                            <input type="radio" name="otp_phone_choice" value="secondary_list" data-phone="${escPhone}">
+                            Secondary Mobile (Row ${idx + 2}): <span style="color: var(--tp-primary); font-weight: 700;">${escPhone}</span>
                         </label>
                     </div>
                 `;
@@ -1125,21 +1128,26 @@ class TechnicianPortal {
                         ${prompt_text}
                     </p>
                     
-                    <div class="tp-phone-card" data-choice="primary" data-phone="${primary_phone}" style="margin-bottom: 10px; padding: 12px; border: 1px solid #e2e8f0; border-radius: 6px; background: #f8fafc; cursor: pointer;">
+                    <div class="tp-phone-card" data-choice="primary" data-phone="${escPrimary}" style="margin-bottom: 10px; padding: 12px; border: 1px solid #e2e8f0; border-radius: 6px; background: #f8fafc; cursor: pointer;">
                         <label style="display: flex; align-items: center; gap: 8px; font-weight: 600; cursor: pointer; margin: 0;">
-                            <input type="radio" name="otp_phone_choice" value="primary" data-phone="${primary_phone}" checked>
-                            Primary Mobile (Row 1): <span style="color: var(--tp-primary); font-weight: 700;">${primary_phone || 'Not Set'}</span>
+                            <input type="radio" name="otp_phone_choice" value="primary" data-phone="${escPrimary}" checked>
+                            Primary Mobile (Row 1): <span style="color: var(--tp-primary); font-weight: 700;">${escPrimary || 'Not Set'}</span>
                         </label>
                     </div>
 
                     ${secondary_cards_html}
 
-                    <div class="tp-phone-card" data-choice="secondary_custom" style="margin-bottom: 18px; padding: 12px; border: 1px solid #e2e8f0; border-radius: 6px; background: #f8fafc; cursor: pointer;">
+                    <div class="tp-phone-card" data-choice="secondary_custom" style="margin-bottom: 14px; padding: 12px; border: 1px solid #e2e8f0; border-radius: 6px; background: #f8fafc; cursor: pointer;">
                         <label style="display: flex; align-items: center; gap: 8px; font-weight: 600; cursor: pointer; margin-bottom: 8px;">
                             <input type="radio" name="otp_phone_choice" value="secondary_custom">
                             Other Secondary Mobile Number
                         </label>
                         <input type="text" id="tp-sec-phone-input" class="form-control" style="font-size: 13px; margin-top: 6px;" placeholder="Enter secondary mobile number (+91-...)">
+                    </div>
+
+                    <div id="tp-wa-otp-confirm-note" style="display: none; margin-bottom: 14px; padding: 10px 12px; border-radius: 6px; background: #f0fdf4; border: 1px solid #bbf7d0; color: #166534; font-size: 12px; line-height: 1.4;">
+                        <i class="fa fa-whatsapp" style="color: #16a34a; margin-right: 4px;"></i>
+                        A WhatsApp confirmation message will also be sent to Primary Mobile (<strong>${escPrimary}</strong>).
                     </div>
 
                     <button class="tp-btn tp-btn-success" id="tp-btn-confirm-checkin" style="width: 100%; justify-content: center; padding: 10px; font-size: 14px;">
@@ -1152,14 +1160,40 @@ class TechnicianPortal {
 
             let $dialog_wrap = checkin_dialog.$wrapper;
 
+            function updateWaConfirmNote() {
+                let $note = $dialog_wrap.find("#tp-wa-otp-confirm-note");
+                if (!ticket_doc.whatsapp_otp_confirmation_enabled || !primClean || primClean.length < 10) {
+                    $note.hide();
+                    return;
+                }
+                let $checked = $dialog_wrap.find("input[name='otp_phone_choice']:checked");
+                let choice = $checked.val() || "primary";
+                if (choice === "secondary_list") {
+                    $note.show();
+                } else if (choice === "secondary_custom") {
+                    let customClean = clean10($dialog_wrap.find("#tp-sec-phone-input").val());
+                    if (!customClean || customClean !== primClean) {
+                        $note.show();
+                    } else {
+                        $note.hide();
+                    }
+                } else {
+                    $note.hide();
+                }
+            }
+
             $dialog_wrap.find(".tp-phone-card").on("click", function (e) {
                 if ($(e.target).is("input[type='text']")) return;
                 $(this).find("input[name='otp_phone_choice']").prop("checked", true);
+                updateWaConfirmNote();
             });
+
+            $dialog_wrap.find("input[name='otp_phone_choice']").on("change", updateWaConfirmNote);
 
             $dialog_wrap.find("#tp-sec-phone-input").on("focus input click change", function (e) {
                 e.stopPropagation();
                 $dialog_wrap.find("input[name='otp_phone_choice'][value='secondary_custom']").prop("checked", true);
+                updateWaConfirmNote();
             });
 
             $dialog_wrap.find("#tp-btn-confirm-checkin").on("click", function () {
@@ -1199,7 +1233,8 @@ class TechnicianPortal {
                         callback: function (res) {
                             btn.prop("disabled", false);
                             if (res.message && res.message.status === "success") {
-                                frappe.show_alert({ message: res.message.message, indicator: "green" });
+                                let ind = res.message.whatsapp_confirmation_error ? "orange" : "green";
+                                frappe.show_alert({ message: frappe.utils.escape_html(res.message.message || ''), indicator: ind }, 7);
                                 checkin_dialog.hide();
                             } else {
                                 frappe.msgprint(res.message ? res.message.message : __("Error resending OTP."));
@@ -1227,7 +1262,8 @@ class TechnicianPortal {
                             callback: function (res) {
                                 btn.prop("disabled", false);
                                 if (res.message && res.message.status === "success") {
-                                    frappe.show_alert({ message: res.message.message, indicator: "green" });
+                                    let ind = res.message.whatsapp_confirmation_error ? "orange" : "green";
+                                    frappe.show_alert({ message: frappe.utils.escape_html(res.message.message || ''), indicator: ind }, 7);
                                     checkin_dialog.hide();
                                     dialog.hide();
                                     self.load_data();

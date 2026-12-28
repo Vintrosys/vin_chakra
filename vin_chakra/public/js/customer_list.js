@@ -10,7 +10,18 @@ frappe.provide("frappe.listview_settings.Customer");
 
 		// Sent here by the New Customer button on /ticket-support
 		if (sessionStorage.getItem("tk_return_to_ticket_support") === "1") {
-			open_quick_entry_for_ticket();
+			let target = null;
+			try {
+				target = JSON.parse(sessionStorage.getItem("tk_quick_entry_target") || "null");
+			} catch (e) { }
+
+			if (target && target.mode === "edit") {
+				// Came from Edit Customer form and navigated back to list without saving
+				sessionStorage.removeItem("tk_return_to_ticket_support");
+				sessionStorage.removeItem("tk_quick_entry_target");
+			} else {
+				open_quick_entry_for_ticket();
+			}
 		}
 	};
 

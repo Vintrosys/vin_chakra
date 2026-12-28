@@ -600,6 +600,42 @@ def _send_otp_sms(ticket, target_mobile_number):
 	return False
 
 
+def _is_otp_whatsapp_confirmation_enabled() -> bool:
+	try:
+		from vin_chakra.whatsapp_api import is_otp_secondary_whatsapp_enabled
+		return is_otp_secondary_whatsapp_enabled()
+	except Exception:
+		return False
+
+
+def _maybe_send_secondary_otp_whatsapp(ticket, primary_phone: str, target_phone: str) -> tuple[bool, str, dict]:
+	"""Send WhatsApp confirmation to primary_phone when OTP SMS went to a secondary/other number."""
+	primary_10 = _clean_phone_10(primary_phone)
+	target_10 = _clean_phone_10(target_phone)
+	if not primary_10 or len(primary_10) < 10 or not target_10 or primary_10 == target_10:
+		return False, "", {"status": "skipped", "reason": "primary_or_same_number"}
+
+	try:
+		from vin_chakra.whatsapp_api import send_otp_secondary_whatsapp_confirmation
+		res = send_otp_secondary_whatsapp_confirmation(
+			ticket=ticket,
+			primary_phone=primary_phone,
+			otp_phone=target_phone,
+		)
+	except Exception as ex:
+		frappe.log_error(frappe.get_traceback(), "AskEva OTP Confirmation Failure")
+		return False, f" (WhatsApp confirmation to primary mobile failed: {str(ex)})", {"status": "error", "message": str(ex)}
+
+	status = (res or {}).get("status")
+	if status == "success":
+		disp_primary = _format_display_phone(primary_phone)
+		return True, f" WhatsApp confirmation sent to primary mobile ({disp_primary}).", res
+	if status == "skipped":
+		return False, "", res
+	err_msg = (res or {}).get("message") or "Unknown WhatsApp error"
+	return False, f" (WhatsApp confirmation to primary mobile failed: {err_msg})", res
+
+
 @frappe.whitelist()
 def get_ticket_detail(ticket_name: str) -> dict:
 	"""Return full ticket detail for the technician, including check log."""
@@ -672,6 +708,7 @@ def get_ticket_detail(ticket_name: str) -> dict:
 		"gst_options": gst_options,
 		"customer": ticket.get("customer"),
 		"contact": ticket.get("contact"),
+		"whatsapp_otp_confirmation_enabled": _is_otp_whatsapp_confirmation_enabled(),
 		"sales_invoice": frappe.db.get_value(
 			"Sales Invoice",
 			{"custom_hd_ticket": ticket_name, "docstatus": ["!=", 2]},
@@ -799,9 +836,11 @@ def technician_checkin(ticket_name: str, latitude: float, longitude: float, loca
 	sms_sent = False
 	sms_msg = ""
 	target_phone = None
+	primary_phone = ""
 
 	if not should_skip_otp:
 		phone_info = _get_ticket_phone_numbers(ticket)
+		primary_phone = phone_info.get("primary_phone") or ticket.custom_customer_mobile_number or ""
 		if not ticket.custom_customer_mobile_number and phone_info.get("primary_phone"):
 			ticket.custom_customer_mobile_number = phone_info["primary_phone"]
 		if not ticket.custom_customer_name and phone_info.get("customer_name"):
@@ -847,16 +886,24 @@ def technician_checkin(ticket_name: str, latitude: float, longitude: float, loca
 	ticket.save(ignore_permissions=True)
 	frappe.db.commit()
 
+	wa_sent = False
+	wa_msg = ""
+	wa_err = ""
 	if not should_skip_otp and target_phone:
 		# Trigger OTP SMS
 		sms_sent = _send_otp_sms(ticket, target_phone)
 		sms_msg = f" OTP sent to {target_phone}." if sms_sent else " (Note: SMS delivery failed or disabled)."
+		if sms_sent:
+			wa_sent, wa_msg, wa_res = _maybe_send_secondary_otp_whatsapp(ticket, primary_phone, target_phone)
+			wa_err = (wa_res or {}).get("message") if (wa_res or {}).get("status") == "error" else ""
 
 	return {
 		"status": "success",
-		"message": f"Checked in successfully. Ticket status set to Working.{sms_msg}",
+		"message": f"Checked in successfully. Ticket status set to Working.{sms_msg}{wa_msg}",
 		"timestamp": str(now),
-		"otp_sent": sms_sent
+		"otp_sent": sms_sent,
+		"whatsapp_confirmation_sent": wa_sent,
+		"whatsapp_confirmation_error": wa_err,
 	}
 
 
@@ -886,6 +933,7 @@ def resend_otp(ticket_name: str, otp_phone_type: str = "primary", secondary_phon
 			ticket.custom_secondary_phone_number = sec_phone_clean
 
 	phone_info = _get_ticket_phone_numbers(ticket)
+	primary_phone = phone_info.get("primary_phone") or ticket.custom_customer_mobile_number or ""
 	if not ticket.custom_customer_mobile_number and phone_info.get("primary_phone"):
 		ticket.custom_customer_mobile_number = phone_info["primary_phone"]
 	if not ticket.custom_customer_name and phone_info.get("customer_name"):
@@ -917,9 +965,16 @@ def resend_otp(ticket_name: str, otp_phone_type: str = "primary", secondary_phon
 
 	sms_sent = _send_otp_sms(ticket, target_phone)
 	if sms_sent:
-		return {"status": "success", "message": f"OTP successfully resent to {target_phone}."}
+		wa_sent, wa_msg, wa_res = _maybe_send_secondary_otp_whatsapp(ticket, primary_phone, target_phone)
+		wa_err = (wa_res or {}).get("message") if (wa_res or {}).get("status") == "error" else ""
+		return {
+			"status": "success",
+			"message": f"OTP successfully resent to {target_phone}.{wa_msg}",
+			"whatsapp_confirmation_sent": wa_sent,
+			"whatsapp_confirmation_error": wa_err,
+		}
 	else:
-		return {"status": "error", "message": "Failed to send OTP SMS. Please check SMS settings or mobile number."}
+		return {"status": "error", "message": "Failed to send OTP SMS. Please check SMS settings or mobile number.", "whatsapp_confirmation_sent": False}
 
 
 @frappe.whitelist()

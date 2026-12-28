@@ -37,5 +37,18 @@
   "modified": "2026-07-01 12:24:17.130604",
   "name": "Working",
   "order": 2
+ },
+ {
+  "category": "Open",
+  "color": "Green",
+  "different_view": 0,
+  "docstatus": 0,
+  "doctype": "HD Ticket Status",
+  "enabled": 1,
+  "label_agent": "WhatsApp",
+  "label_customer": "WhatsApp",
+  "modified": "2026-12-28 12:45:00.000000",
+  "name": "WhatsApp",
+  "order": 1
  }
 ]

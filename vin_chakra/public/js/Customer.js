@@ -14,6 +14,7 @@ frappe.ui.form.on("Customer", {
 		if (sessionStorage.getItem("tk_return_to_ticket_support") === "1") {
 			sessionStorage.removeItem("tk_return_to_ticket_support");
 			const targetJson = sessionStorage.getItem("tk_quick_entry_target");
+			sessionStorage.removeItem("tk_quick_entry_target");
 			let target = null;
 			if (targetJson) { try { target = JSON.parse(targetJson); } catch (e) { } }
 			sessionStorage.setItem(
@@ -30,6 +31,7 @@ frappe.ui.form.on("Customer", {
 					name: frm.doc.name,
 					customer_name: frm.doc.customer_name || frm.doc.name,
 					mobile_no: frm.doc.mobile_no || frm.doc.mobile_number || "",
+					custom_secondary_phone: frm.doc.custom_secondary_phone || "",
 					email_id: frm.doc.email_id || frm.doc.email_address || "",
 					address_line1: frm.doc.address_line1 || "",
 					city: frm.doc.city || "",

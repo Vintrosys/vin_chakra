@@ -94,6 +94,67 @@ def ensure_outsourcing_setup():
 		print("Sales Invoice outsourcing custom fields verified.")
 
 
+def configure_askeva_otp_defaults():
+	if not frappe.db.exists("DocType", "AskEva Settings"):
+		return
+	# Only seed defaults if the field has never been saved in tabSingles yet,
+	# so an admin explicitly turning the checkbox off is respected on migrate.
+	already_set = frappe.db.exists(
+		"Singles",
+		{"doctype": "AskEva Settings", "field": "enable_otp_secondary_whatsapp"},
+	)
+	chatbot_set = frappe.db.exists(
+		"Singles",
+		{"doctype": "AskEva Settings", "field": "chatbot_api_token"},
+	)
+	if not already_set or not chatbot_set:
+		import secrets
+		from vin_chakra.whatsapp_api import DEFAULT_OTP_CONFIRMATION_TEMPLATE, DEFAULT_OTP_TEMPLATE_PARAMS
+
+		settings = frappe.get_single("AskEva Settings")
+		if not already_set:
+			settings.enable_otp_secondary_whatsapp = 1
+			if not settings.get("otp_send_mode"):
+				settings.otp_send_mode = "Template Message"
+			if not settings.get("otp_template_name"):
+				settings.otp_template_name = "utility_notify"
+			if not settings.get("otp_template_language"):
+				settings.otp_template_language = settings.get("default_language_code") or "en"
+			if not settings.get("otp_template_params"):
+				settings.otp_template_params = DEFAULT_OTP_TEMPLATE_PARAMS
+			if not settings.get("otp_message_template"):
+				settings.otp_message_template = DEFAULT_OTP_CONFIRMATION_TEMPLATE
+
+		if not chatbot_set:
+			settings.enable_chatbot_api = 1
+			if not settings.get("chatbot_api_token"):
+				settings.chatbot_api_token = secrets.token_hex(24)
+
+		settings.save(ignore_permissions=True)
+		frappe.db.commit()
+		print("AskEva Settings OTP & Chatbot defaults configured.")
+
+
+def create_whatsapp_ticket_status():
+	if not frappe.db.exists("DocType", "HD Ticket Status"):
+		return
+	if not frappe.db.exists("HD Ticket Status", "WhatsApp"):
+		doc = frappe.get_doc({
+			"doctype": "HD Ticket Status",
+			"label_agent": "WhatsApp",
+			"label_customer": "WhatsApp",
+			"category": "Open",
+			"color": "Green",
+			"enabled": 1,
+			"different_view": 0,
+			"order": 1,
+		})
+		doc.insert(ignore_permissions=True)
+		frappe.db.commit()
+		frappe.cache().delete_value("enabled_hd_ticket_statuses")
+		print("HD Ticket Status 'WhatsApp' created successfully.")
+
+
 def run_setup():
 	print("Starting post-install/migrate setup for Vin Chakra...")
 
@@ -116,5 +177,15 @@ def run_setup():
 		ensure_outsourcing_setup()
 	except Exception as e:
 		frappe.log_error(message=f"Setup Outsourcing Error: {e}", title="Vin Chakra Setup Error")
+
+	try:
+		configure_askeva_otp_defaults()
+	except Exception as e:
+		frappe.log_error(message=f"Setup AskEva OTP Defaults Error: {e}", title="Vin Chakra Setup Error")
+
+	try:
+		create_whatsapp_ticket_status()
+	except Exception as e:
+		frappe.log_error(message=f"Setup WhatsApp Ticket Status Error: {e}", title="Vin Chakra Setup Error")
 
 	print("Vin Chakra setup execution complete.")

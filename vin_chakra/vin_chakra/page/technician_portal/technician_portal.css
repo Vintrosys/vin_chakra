@@ -392,6 +392,7 @@
 }
 
 .tp-badge-status-Open { background: #f1f5f9; color: #475569; }
+.tp-badge-status-WhatsApp { background: #dcfce7; color: #15803d; }
 .tp-badge-status-Working { background: #e0f2fe; color: #0369a1; }
 .tp-badge-status-Pending { background: #fef3c7; color: #d97706; }
 .tp-badge-status-Resolved { background: #dcfce7; color: #15803d; }

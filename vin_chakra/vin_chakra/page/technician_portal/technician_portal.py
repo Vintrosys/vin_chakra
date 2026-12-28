@@ -84,7 +84,7 @@ def get_portal_data(
     summary_query = f"""
         SELECT 
             COUNT(*) as `Total`,
-            SUM(CASE WHEN status = 'Open' THEN 1 ELSE 0 END) as `Open`,
+            SUM(CASE WHEN status IN ('Open', 'WhatsApp') THEN 1 ELSE 0 END) as `Open`,
             SUM(CASE WHEN status = 'Working' THEN 1 ELSE 0 END) as `Working`,
             SUM(CASE WHEN status = 'Resolved' THEN 1 ELSE 0 END) as `Resolved`,
             SUM(CASE WHEN status = 'Pending' THEN 1 ELSE 0 END) as `Pending`
