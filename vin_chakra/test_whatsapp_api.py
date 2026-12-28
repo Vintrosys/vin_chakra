@@ -431,9 +431,9 @@ class TestAskEvaInvoiceDispatch(unittest.TestCase):
 			self.assertEqual(data_ct["customer_id"], cust.name)
 			self.assertEqual(data_ct["matched_on"], "contact_secondary")
 
-			# AskEva Dynamic Endpoint parameter label ("User phone number") -> 200
+			# AskEva Dynamic Endpoint parameter label ("User phone number" / "fromNumber") -> 200
 			resp_dyn = whatsapp_api.validate_whatsapp_customer(
-				**{"User phone number": "919840112233", "token": "test_chatbot_secret_12345"}
+				**{"fromNumber": "919840112233", "token": "test_chatbot_secret_12345"}
 			)
 			self.assertEqual(resp_dyn.status_code, 200)
 			data_dyn = _json.loads(resp_dyn.get_data(as_text=True))
@@ -461,10 +461,10 @@ class TestAskEvaInvoiceDispatch(unittest.TestCase):
 			resp = whatsapp_api.create_ticket_from_whatsapp_flow(
 				**{
 					"token": "test_chatbot_secret_12345",
-					"User phone number": "919840556677",
-					"Subject": "Thread cutting issue",
-					"Spare Required": "Rotary Hook, Bobbin Case",
-					"Branch": branch or "",
+					"fromNumber": "919840556677",
+					"flow:Subject": "Thread cutting issue",
+					"flow:Spare Required": "Rotary Hook, Bobbin Case",
+					"flow:Branch": branch or "",
 					# Even if caller passes another ticket_type or machine fields, WhatsApp enforces Service and skips machines
 					"ticket_type": "Installation",
 					"machine_type": "SOME-ITEM",
