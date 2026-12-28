@@ -1235,6 +1235,7 @@ def _extract_phone_candidates(payload: dict) -> list[str]:
 		"mobile",
 		"mobile_no",
 		"phone_number",
+		"from_number",
 		"user_phone_number",
 		"user_phone",
 		"user_mobile",
@@ -1665,7 +1666,12 @@ def create_ticket_from_whatsapp_flow(**kwargs: object) -> Response:
 		if isinstance(payload.get(nested_key), dict):
 			fields.update(payload[nested_key])
 	fields.update({k: v for k, v in payload.items() if not isinstance(v, dict)})
-	norm_fields = {_normalize_payload_key(k): v for k, v in fields.items()}
+	norm_fields = {}
+	for k, v in fields.items():
+		nk = _normalize_payload_key(k)
+		norm_fields[nk] = v
+		if nk.startswith("flow_") and len(nk) > 5:
+			norm_fields.setdefault(nk[5:], v)
 
 	def _pick_field(*keys: str) -> str:
 		for key in keys:
@@ -1750,7 +1756,14 @@ def create_ticket_from_whatsapp_flow(**kwargs: object) -> Response:
 			doc.custom_branch = matched_branch
 
 		# Required spares & optional description
-		spares = _pick_field("custom_required_spares", "required_spares", "required_spare", "spares")
+		spares = _pick_field(
+			"custom_required_spares",
+			"required_spares",
+			"required_spare",
+			"spare_required",
+			"spares_required",
+			"spares",
+		)
 		if spares:
 			doc.custom_required_spares = spares
 
