@@ -489,5 +489,40 @@ class TestAskEvaInvoiceDispatch(unittest.TestCase):
 			self.assertEqual(t.ticket_type, "Service")
 			self.assertEqual(t.status, "WhatsApp")
 			self.assertEqual(t.custom_machine_type_list, [])
+
+			# AskEva masked test sample (e.g. '919495******') returns 200 dry_run schema without creating a ticket
+			resp_masked = whatsapp_api.create_ticket_from_whatsapp_flow(
+				**{
+					"token": "test_chatbot_secret_12345",
+					"sampleValues": {
+						"fromNumber": "919495******",
+						"flow:Subject": "Sample_Subject",
+						"flow:Spare Required": "Sample_Spare Required",
+						"flow:Branch": "Sample_Branch",
+					},
+				}
+			)
+			self.assertEqual(resp_masked.status_code, 200)
+			data_masked = _json.loads(resp_masked.get_data(as_text=True))
+			self.assertTrue(data_masked.get("dry_run"))
+			self.assertEqual(data_masked.get("ticket_no"), "SAMPLE-TICKET-001")
+			self.assertFalse(frappe.db.exists("HD Ticket", "SAMPLE-TICKET-001"))
+
+			# Nested payload wrapping works for real numbers too
+			resp_nested = whatsapp_api.create_ticket_from_whatsapp_flow(
+				**{
+					"token": "test_chatbot_secret_12345",
+					"sampleValues": {
+						"Contact Number": "919840556677",
+						"Subject": "Nested flow issue",
+						"Spare Required": "Tension Spring",
+						"Branch": branch or "",
+					},
+				}
+			)
+			self.assertEqual(resp_nested.status_code, 200)
+			data_nested = _json.loads(resp_nested.get_data(as_text=True))
+			self.assertFalse(data_nested.get("dry_run"))
+			self._cleanup.append(("HD Ticket", data_nested["ticket_no"]))
 		finally:
 			frappe.set_user("Administrator")

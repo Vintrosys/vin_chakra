@@ -445,6 +445,7 @@ def dispatch_askeva_whatsapp(
 		template_obj = {
 			"name": t_name,
 			"language": {
+				"policy": "deterministic",
 				"code": lang
 			}
 		}
@@ -1228,31 +1229,103 @@ def _normalize_payload_key(key: object) -> str:
 	return re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
 
 
+_PHONE_EXACT_KEYS = {
+	"phone",
+	"mobile",
+	"mobile_no",
+	"phone_number",
+	"from_number",
+	"user_phone_number",
+	"user_phone",
+	"user_mobile",
+	"user_mobile_no",
+	"user_number",
+	"whatsapp_number",
+	"wa_number",
+	"number",
+	"wa_id",
+	"from",
+	"sender",
+	"contact_number",
+	"customer_mobile",
+	"customer_phone",
+	"mobile_number",
+	"q",
+}
+
+
+def _iter_nested_dicts(obj: object, depth: int = 0) -> list[dict]:
+	"""Return all dicts found inside nested dicts/lists up to depth 6 (outermost first)."""
+	if depth > 6:
+		return []
+	found: list[dict] = []
+	if isinstance(obj, dict):
+		found.append(obj)
+		# Handle [{key/name: ..., value: ...}] or {key: ..., value: ...} structures
+		k_alias = obj.get("key") or obj.get("name") or obj.get("param") or obj.get("label")
+		if isinstance(k_alias, str) and "value" in obj and not isinstance(obj["value"], (dict, list)):
+			found.append({k_alias: obj["value"]})
+		for v in obj.values():
+			if isinstance(v, (dict, list)):
+				found.extend(_iter_nested_dicts(v, depth + 1))
+	elif isinstance(obj, list):
+		for item in obj:
+			if isinstance(item, (dict, list)):
+				found.extend(_iter_nested_dicts(item, depth + 1))
+	return found
+
+
+def _redact_payload_for_log(obj: object, depth: int = 0) -> object:
+	if depth > 6:
+		return "..."
+	if isinstance(obj, dict):
+		out = {}
+		for k, v in obj.items():
+			if any(tok in str(k).lower() for tok in ("token", "secret", "password", "authorization")):
+				out[k] = "***REDACTED***"
+			else:
+				out[k] = _redact_payload_for_log(v, depth + 1)
+		return out
+	if isinstance(obj, list):
+		return [_redact_payload_for_log(i, depth + 1) for i in obj[:20]]
+	return obj
+
+
+def _log_chatbot_payload_miss(endpoint: str, payload: dict, candidates: list[str]) -> None:
+	try:
+		frappe.log_error(
+			title=f"AskEva {endpoint} Lookup Miss",
+			message=json.dumps(
+				{
+					"endpoint": endpoint,
+					"extracted_candidates": candidates,
+					"payload": _redact_payload_for_log(payload),
+				},
+				default=str,
+				indent=2,
+			),
+		)
+	except Exception:
+		pass
+
+
+def _has_askeva_masked_test_phone(payload: dict) -> bool:
+	"""Detect AskEva's masked 'Sample Values for Testing' contact (e.g. '919495******')."""
+	for d in _iter_nested_dicts(payload):
+		for k, val in d.items():
+			if not isinstance(val, str):
+				continue
+			nk = _normalize_payload_key(k)
+			if (
+				nk in _PHONE_EXACT_KEYS
+				or any(tok in nk for tok in ("phone", "mobile", "whatsapp", "contact_number"))
+			) and "*" in val and any(ch.isdigit() for ch in val):
+				return True
+	return False
+
+
 def _extract_phone_candidates(payload: dict) -> list[str]:
-	"""Extract candidate phone strings from flat params, nested dicts, or Meta/AskEva webhooks."""
-	phone_keys = {
-		"phone",
-		"mobile",
-		"mobile_no",
-		"phone_number",
-		"from_number",
-		"user_phone_number",
-		"user_phone",
-		"user_mobile",
-		"user_mobile_no",
-		"user_number",
-		"whatsapp_number",
-		"wa_number",
-		"number",
-		"wa_id",
-		"from",
-		"sender",
-		"contact_number",
-		"customer_mobile",
-		"customer_phone",
-		"mobile_number",
-		"q",
-	}
+	"""Extract candidate phone strings recursively from flat params, nested dicts/lists, or Meta/AskEva webhooks."""
 	candidates = []
 
 	def _collect_from_dict(d: dict):
@@ -1260,7 +1333,7 @@ def _extract_phone_candidates(payload: dict) -> list[str]:
 			return
 		normalized_items = [(_normalize_payload_key(k), v) for k, v in d.items()]
 		for nk, val in normalized_items:
-			if nk in phone_keys and isinstance(val, (str, int)) and len(_digits(val)) >= 10:
+			if nk in _PHONE_EXACT_KEYS and isinstance(val, (str, int)) and len(_digits(val)) >= 10:
 				candidates.append(str(val).strip())
 		# Fallback for any dynamic AskEva parameter label containing phone/mobile/whatsapp
 		for nk, val in normalized_items:
@@ -1273,44 +1346,8 @@ def _extract_phone_candidates(payload: dict) -> list[str]:
 			):
 				candidates.append(str(val).strip())
 
-	_collect_from_dict(payload)
-
-	for nested_key in (
-		"data",
-		"contact",
-		"customer",
-		"user",
-		"sender",
-		"payload",
-		"parameters",
-		"response",
-		"flow_response",
-		"flow_data",
-		"flowData",
-		"response_json",
-	):
-		if isinstance(payload.get(nested_key), dict):
-			_collect_from_dict(payload[nested_key])
-
-	# Meta Cloud API / AskEva webhook nested arrays
-	for list_key, item_key in (("contacts", "wa_id"), ("contacts", "phone"), ("messages", "from")):
-		items = payload.get(list_key)
-		if isinstance(items, list) and items and isinstance(items[0], dict):
-			val = items[0].get(item_key)
-			if val and len(_digits(val)) >= 10:
-				candidates.append(str(val).strip())
-
-	entries = payload.get("entry")
-	if isinstance(entries, list):
-		for entry in entries:
-			changes = entry.get("changes") if isinstance(entry, dict) else None
-			if not isinstance(changes, list):
-				continue
-			for change in changes:
-				value = change.get("value") if isinstance(change, dict) else None
-				if isinstance(value, dict):
-					_extract_nested = _extract_phone_candidates(value)
-					candidates.extend(_extract_nested)
+	for d in _iter_nested_dicts(payload):
+		_collect_from_dict(d)
 
 	# Also allow header fallback for Static Endpoints configured with a header variable
 	for hdr in ("X-Customer-Phone", "X-WhatsApp-Number", "X-Phone"):
@@ -1557,7 +1594,32 @@ def validate_whatsapp_customer(phone: str | None = None, **kwargs: object) -> Re
 		return auth_err
 
 	candidates = _extract_phone_candidates(payload)
+	if not candidates and _has_askeva_masked_test_phone(payload):
+		return _json_response(
+			{
+				"status": "success",
+				"success": True,
+				"valid": True,
+				"isValid": True,
+				"found": True,
+				"dry_run": True,
+				"customer_id": "TEST-CUSTOMER",
+				"customer_name": "Sample Customer",
+				"mobile_no": "+91 9876543210",
+				"secondary_phone": "",
+				"matched_on": "sample_test",
+				"matched_phone": "+91 9876543210",
+				"email_id": "",
+				"address_line1": "",
+				"city": "",
+				"state": "",
+				"primary_contact": "",
+			},
+			status_code=200,
+		)
+
 	if not candidates:
+		_log_chatbot_payload_miss("validate_whatsapp_customer", payload, candidates)
 		return _json_response(
 			{
 				"status": "error",
@@ -1578,6 +1640,7 @@ def validate_whatsapp_customer(phone: str | None = None, **kwargs: object) -> Re
 			break
 
 	if not customer:
+		_log_chatbot_payload_miss("validate_whatsapp_customer", payload, candidates)
 		return _json_response(
 			{
 				"status": "error",
@@ -1660,12 +1723,12 @@ def create_ticket_from_whatsapp_flow(**kwargs: object) -> Response:
 	if auth_err is not None:
 		return auth_err
 
-	# Merge nested flow submission dicts onto a flat view (top-level keys win if duplicated)
+	# Merge nested flow submission dicts onto a flat view (outer/top-level keys win if duplicated)
 	fields = {}
-	for nested_key in ("response_json", "flow_response", "flow_data", "flowData", "parameters", "response", "data"):
-		if isinstance(payload.get(nested_key), dict):
-			fields.update(payload[nested_key])
-	fields.update({k: v for k, v in payload.items() if not isinstance(v, dict)})
+	for d in reversed(_iter_nested_dicts(payload)):
+		for k, v in d.items():
+			if not isinstance(v, (dict, list)):
+				fields[k] = v
 	norm_fields = {}
 	for k, v in fields.items():
 		nk = _normalize_payload_key(k)
@@ -1700,7 +1763,35 @@ def create_ticket_from_whatsapp_flow(**kwargs: object) -> Response:
 			if customer_info:
 				break
 
+	if not customer_info and not phone_candidates and _has_askeva_masked_test_phone(payload):
+		return _json_response(
+			{
+				"status": "success",
+				"dry_run": True,
+				"ticket_no": "SAMPLE-TICKET-001",
+				"ticket_id": "SAMPLE-TICKET-001",
+				"subject": _pick_field("subject", "issue", "problem") or "Sample_Subject",
+				"required_spares": _pick_field(
+					"custom_required_spares",
+					"required_spares",
+					"required_spare",
+					"spare_required",
+					"spares_required",
+					"spares",
+				) or "Sample_Spare Required",
+				"customer_id": "TEST-CUSTOMER",
+				"customer_name": "Sample Customer",
+				"branch": _pick_field("custom_branch", "branch") or "Head Office",
+				"ticket_type": "Service",
+				"ticket_date": str(frappe.utils.nowdate()),
+				"ticket_status": WHATSAPP_TICKET_STATUS,
+				"message": "Dry-run sample response for AskEva API mapping.",
+			},
+			status_code=200,
+		)
+
 	if not customer_info:
+		_log_chatbot_payload_miss("create_ticket_from_whatsapp_flow", payload, phone_candidates)
 		return _json_response(
 			{
 				"status": "error",
