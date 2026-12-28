@@ -1222,38 +1222,72 @@ def _verify_chatbot_request(payload: dict) -> Response | None:
 	return None
 
 
+def _normalize_payload_key(key: object) -> str:
+	"""Normalize JSON/query keys (camelCase, spaces, punctuation) to snake_case."""
+	s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(key or ""))
+	return re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
+
+
 def _extract_phone_candidates(payload: dict) -> list[str]:
 	"""Extract candidate phone strings from flat params, nested dicts, or Meta/AskEva webhooks."""
-	phone_keys = (
+	phone_keys = {
 		"phone",
 		"mobile",
 		"mobile_no",
 		"phone_number",
+		"user_phone_number",
+		"user_phone",
+		"user_mobile",
+		"user_mobile_no",
+		"user_number",
 		"whatsapp_number",
 		"wa_number",
 		"number",
 		"wa_id",
-		"userNumber",
 		"from",
 		"sender",
 		"contact_number",
 		"customer_mobile",
+		"customer_phone",
 		"mobile_number",
 		"q",
-	)
+	}
 	candidates = []
 
 	def _collect_from_dict(d: dict):
 		if not isinstance(d, dict):
 			return
-		for key in phone_keys:
-			val = d.get(key)
-			if isinstance(val, (str, int)) and len(_digits(val)) >= 10:
+		normalized_items = [(_normalize_payload_key(k), v) for k, v in d.items()]
+		for nk, val in normalized_items:
+			if nk in phone_keys and isinstance(val, (str, int)) and len(_digits(val)) >= 10:
+				candidates.append(str(val).strip())
+		# Fallback for any dynamic AskEva parameter label containing phone/mobile/whatsapp
+		for nk, val in normalized_items:
+			if (
+				any(tok in nk for tok in ("phone", "mobile", "whatsapp"))
+				and "secondary" not in nk
+				and "alternate" not in nk
+				and isinstance(val, (str, int))
+				and len(_digits(val)) >= 10
+			):
 				candidates.append(str(val).strip())
 
 	_collect_from_dict(payload)
 
-	for nested_key in ("data", "contact", "customer", "user", "sender", "payload", "flow_response", "response_json"):
+	for nested_key in (
+		"data",
+		"contact",
+		"customer",
+		"user",
+		"sender",
+		"payload",
+		"parameters",
+		"response",
+		"flow_response",
+		"flow_data",
+		"flowData",
+		"response_json",
+	):
 		if isinstance(payload.get(nested_key), dict):
 			_collect_from_dict(payload[nested_key])
 
@@ -1526,7 +1560,9 @@ def validate_whatsapp_customer(phone: str | None = None, **kwargs: object) -> Re
 		return _json_response(
 			{
 				"status": "error",
+				"success": False,
 				"valid": False,
+				"isValid": False,
 				"found": False,
 				"customer_name": "",
 				"message": "Valid 10-digit WhatsApp mobile number is required (pass ?phone=... or JSON body).",
@@ -1544,7 +1580,9 @@ def validate_whatsapp_customer(phone: str | None = None, **kwargs: object) -> Re
 		return _json_response(
 			{
 				"status": "error",
+				"success": False,
 				"valid": False,
+				"isValid": False,
 				"found": False,
 				"customer_name": "",
 				"checked_phone": _format_whatsapp_display_phone(candidates[0]),
@@ -1556,7 +1594,9 @@ def validate_whatsapp_customer(phone: str | None = None, **kwargs: object) -> Re
 	return _json_response(
 		{
 			"status": "success",
+			"success": True,
 			"valid": True,
+			"isValid": True,
 			"found": True,
 			**customer,
 		},
@@ -1621,13 +1661,25 @@ def create_ticket_from_whatsapp_flow(**kwargs: object) -> Response:
 
 	# Merge nested flow submission dicts onto a flat view (top-level keys win if duplicated)
 	fields = {}
-	for nested_key in ("response_json", "flow_response", "data"):
+	for nested_key in ("response_json", "flow_response", "flow_data", "flowData", "parameters", "response", "data"):
 		if isinstance(payload.get(nested_key), dict):
 			fields.update(payload[nested_key])
 	fields.update({k: v for k, v in payload.items() if not isinstance(v, dict)})
+	norm_fields = {_normalize_payload_key(k): v for k, v in fields.items()}
+
+	def _pick_field(*keys: str) -> str:
+		for key in keys:
+			val = fields.get(key)
+			if val is None:
+				val = norm_fields.get(_normalize_payload_key(key))
+			if val not in (None, ""):
+				s = str(val).strip()
+				if s:
+					return s
+		return ""
 
 	customer_info = None
-	explicit_customer = (fields.get("customer_id") or fields.get("customer") or "").strip()
+	explicit_customer = _pick_field("customer_id", "customer")
 	if explicit_customer and frappe.db.exists("Customer", explicit_customer):
 		c_doc = frappe.get_doc("Customer", explicit_customer)
 		customer_info = {
@@ -1662,23 +1714,26 @@ def create_ticket_from_whatsapp_flow(**kwargs: object) -> Response:
 		doc.flags.whatsapp_ticket_status = wa_status
 		doc.status = wa_status
 		doc.customer = customer_info["customer_id"]
-		doc.custom_customer_name = (fields.get("customer_name") or customer_info.get("customer_name") or "").strip()
+		doc.custom_customer_name = _pick_field("customer_name") or customer_info.get("customer_name") or ""
 
 		if phone_candidates:
 			doc.custom_customer_mobile_number = _format_whatsapp_display_phone(phone_candidates[0])
 		elif customer_info.get("mobile_no"):
 			doc.custom_customer_mobile_number = customer_info["mobile_no"]
 
-		sec_phone = (fields.get("secondary_phone") or fields.get("custom__secondary_phone_number") or "").strip()
+		sec_phone = _pick_field("secondary_phone", "custom__secondary_phone_number")
 		if sec_phone:
 			doc.custom__secondary_phone_number = _format_whatsapp_display_phone(sec_phone)
 
-		if fields.get("address") or fields.get("custom_address"):
-			doc.custom_address = str(fields.get("address") or fields.get("custom_address")).strip()
-		if fields.get("city") or fields.get("custom_city__district_"):
-			doc.custom_city__district_ = str(fields.get("city") or fields.get("custom_city__district_")).strip()
-		if fields.get("state") or fields.get("custom_state"):
-			doc.custom_state = str(fields.get("state") or fields.get("custom_state")).strip()
+		addr_val = _pick_field("address", "custom_address")
+		if addr_val:
+			doc.custom_address = addr_val
+		city_val = _pick_field("city", "custom_city__district_")
+		if city_val:
+			doc.custom_city__district_ = city_val
+		state_val = _pick_field("state", "custom_state")
+		if state_val:
+			doc.custom_state = state_val
 
 		# Date: always take the current date when ticket is created via WhatsApp
 		doc.custom_date = frappe.utils.nowdate()
@@ -1689,35 +1744,24 @@ def create_ticket_from_whatsapp_flow(**kwargs: object) -> Response:
 			doc.ticket_type = service_type
 
 		# Branch
-		raw_branch = (fields.get("custom_branch") or fields.get("branch") or "").strip()
+		raw_branch = _pick_field("custom_branch", "branch")
 		matched_branch = _match_link_ignore_case("Branch", raw_branch, exclude_prefix="All ") if raw_branch else None
 		if matched_branch:
 			doc.custom_branch = matched_branch
 
 		# Required spares & optional description
-		spares = (
-			fields.get("custom_required_spares")
-			or fields.get("required_spares")
-			or fields.get("required_spare")
-			or fields.get("spares")
-			or ""
-		).strip()
+		spares = _pick_field("custom_required_spares", "required_spares", "required_spare", "spares")
 		if spares:
 			doc.custom_required_spares = spares
 
-		desc = (fields.get("description") or fields.get("remarks") or fields.get("notes") or fields.get("issue_details") or "").strip()
+		desc = _pick_field("description", "remarks", "notes", "issue_details")
 		if desc:
 			doc.description = desc
 
 		# Intentionally skip custom_machine_type_list: Chief Technician / Admin will fill machine details in ERP later.
 
 		# Subject (reqd)
-		raw_subject = (
-			fields.get("subject")
-			or fields.get("issue")
-			or fields.get("problem")
-			or ""
-		).strip()
+		raw_subject = _pick_field("subject", "issue", "problem")
 		if not raw_subject and desc:
 			raw_subject = desc[:140]
 		if not raw_subject:
