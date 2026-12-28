@@ -1147,8 +1147,9 @@ def _get_header_ci(header_name: str) -> str:
 	return (req.headers.get(header_name) or "").strip()
 
 
-def _parse_chatbot_request_payload() -> dict:
-	"""Merge query/form params and raw JSON body (including nested AskEva/Meta flow JSON)."""
+def _parse_askeva_request() -> dict:
+	"""Collect everything AskEva might have sent: query/form params plus a raw
+	JSON body (both the Validator and the Flow node POST JSON)."""
 	payload = {}
 	form = getattr(frappe, "form_dict", None) or {}
 	for k, v in form.items():
@@ -1166,32 +1167,153 @@ def _parse_chatbot_request_payload() -> dict:
 		except Exception:
 			pass
 
-	for nested_key in ("data", "flow_response", "response_json"):
-		val = payload.get(nested_key)
-		if isinstance(val, str) and val.strip().startswith("{"):
-			try:
-				parsed = json.loads(val)
-				if isinstance(parsed, dict):
-					payload[nested_key] = parsed
-			except Exception:
-				pass
-
 	return payload
 
 
-def _verify_chatbot_request(payload: dict) -> Response | None:
-	"""Check enable_chatbot_api and optional chatbot_api_token. Returns an error Response or None."""
+def _normalize_key(key: object) -> str:
+	"""'flow:Spare Required' -> 'spare_required'; 'fromNumber' -> 'from_number'.
+
+	AskEva's Flow dynamic params arrive JSON-keyed exactly as declared on the
+	node (e.g. "flow:Subject", matching the Flow field's label verbatim), so
+	the "flow:" prefix is stripped before the usual camelCase/punctuation
+	normalization.
+	"""
+	s = re.sub(r"^flow[:_]", "", str(key or ""), flags=re.IGNORECASE)
+	s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s)
+	return re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
+
+
+def _flatten_payload(obj: object, depth: int = 0) -> list[tuple[str, object]]:
+	"""Yield every (key, value) leaf in obj, however deep AskEva nested this
+	particular submission (it has sent both flat JSON and one-level-wrapped
+	Meta-style payloads for the same node)."""
+	if depth > 6:
+		return []
+	pairs: list[tuple[str, object]] = []
+	if isinstance(obj, dict):
+		for k, v in obj.items():
+			if isinstance(v, (dict, list)):
+				pairs.extend(_flatten_payload(v, depth + 1))
+			else:
+				pairs.append((str(k), v))
+	elif isinstance(obj, list):
+		for item in obj:
+			pairs.extend(_flatten_payload(item, depth + 1))
+	return pairs
+
+
+def _build_lookup(payload: dict) -> dict:
+	"""Flat {normalized_key: value} view of the payload. Top-level keys are
+	applied last so they win over a same-named key found while flattening a
+	nested wrapper."""
+	lookup: dict = {}
+	for k, v in _flatten_payload(payload):
+		lookup.setdefault(_normalize_key(k), v)
+	for k, v in payload.items():
+		if not isinstance(v, (dict, list)):
+			lookup[_normalize_key(k)] = v
+	return lookup
+
+
+_PHONE_KEYS = (
+	"from_number",
+	"phone",
+	"mobile",
+	"mobile_no",
+	"mobile_number",
+	"phone_number",
+	"user_phone_number",
+	"user_phone",
+	"user_mobile",
+	"user_mobile_no",
+	"user_number",
+	"whatsapp_number",
+	"wa_number",
+	"wa_id",
+	"number",
+	"from",
+	"sender",
+	"contact_number",
+	"customer_mobile",
+	"customer_phone",
+	"q",
+)
+
+
+def _get_phone(lookup: dict) -> str:
+	"""Best-guess WhatsApp sender number out of the lookup: try the exact keys
+	AskEva is known to use first, then fall back to any key that merely
+	mentions phone/mobile/whatsapp (excluding secondary/alternate numbers) to
+	catch a Flow field label we have not seen yet."""
+	for key in _PHONE_KEYS:
+		val = lookup.get(key)
+		if val not in (None, "") and len(_digits(val)) >= 10:
+			return str(val).strip()
+	for key, val in lookup.items():
+		if "secondary" in key or "alternate" in key:
+			continue
+		if (
+			any(tok in key for tok in ("phone", "mobile", "whatsapp"))
+			and isinstance(val, (str, int))
+			and len(_digits(val)) >= 10
+		):
+			return str(val).strip()
+	return ""
+
+
+# Canonical ticket field -> accepted normalized key spellings (most likely
+# first). AskEva has sent all of these at one point or another for the
+# "Raise a ticket" Flow, depending on how the Flow field was labeled.
+_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
+	"customer_id": ("customer_id", "customer"),
+	"customer_name": ("customer_name",),
+	"subject": ("subject", "issue", "problem"),
+	"description": ("description", "remarks", "notes", "issue_details"),
+	"spares": (
+		"custom_required_spares",
+		"required_spares",
+		"required_spare",
+		"spare_required",
+		"spares_required",
+		"spares",
+	),
+	"branch": ("custom_branch", "branch"),
+	"secondary_phone": ("secondary_phone", "custom__secondary_phone_number"),
+	"address": ("address", "custom_address"),
+	"city": ("city", "custom_city__district_"),
+	"state": ("state", "custom_state"),
+}
+
+
+def _get_field(lookup: dict, canonical: str) -> str:
+	for key in _FIELD_ALIASES[canonical]:
+		val = lookup.get(key)
+		if val not in (None, ""):
+			s = str(val).strip()
+			if s:
+				return s
+	return ""
+
+
+def _is_askeva_sample_test(lookup: dict) -> bool:
+	"""AskEva's 'Sample Values for Testing' button sends a masked contact like
+	'919495******' instead of a real number; treat that as a dry run so the
+	response-mapping test gets a 200 with sample data instead of a 404."""
+	for key, val in lookup.items():
+		if not isinstance(val, str) or "*" not in val:
+			continue
+		if (key in _PHONE_KEYS or any(tok in key for tok in ("phone", "mobile", "whatsapp"))) and any(
+			ch.isdigit() for ch in val
+		):
+			return True
+	return False
+
+
+def _check_chatbot_auth(lookup: dict) -> tuple[int, str] | None:
+	"""Return (status_code, message) if the request should be rejected, else None."""
 	settings = frappe.get_single("AskEva Settings")
 	if not settings.get("enable_chatbot_api"):
-		return _json_response(
-			{
-				"status": "error",
-				"valid": False,
-				"found": False,
-				"message": "Chatbot & Flow APIs are disabled in AskEva Settings.",
-			},
-			status_code=403,
-		)
+		return 403, "Chatbot & Flow APIs are disabled in AskEva Settings."
 
 	expected = (settings.get("chatbot_api_token") or "").strip()
 	if not expected:
@@ -1207,72 +1329,12 @@ def _verify_chatbot_request(payload: dict) -> Response | None:
 		if auth.lower().startswith("bearer "):
 			supplied = auth[7:].strip()
 	if not supplied:
-		supplied = str(payload.get("token") or "").strip()
+		supplied = str(lookup.get("token") or "").strip()
 
 	if not supplied or not hmac.compare_digest(supplied, expected):
-		return _json_response(
-			{
-				"status": "error",
-				"valid": False,
-				"found": False,
-				"message": "Unauthorized: invalid or missing X-AskEva-Token header.",
-			},
-			status_code=401,
-		)
+		return 401, "Unauthorized: invalid or missing X-AskEva-Token header/token."
 
 	return None
-
-
-def _normalize_payload_key(key: object) -> str:
-	"""Normalize JSON/query keys (camelCase, spaces, punctuation) to snake_case."""
-	s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(key or ""))
-	return re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
-
-
-_PHONE_EXACT_KEYS = {
-	"phone",
-	"mobile",
-	"mobile_no",
-	"phone_number",
-	"from_number",
-	"user_phone_number",
-	"user_phone",
-	"user_mobile",
-	"user_mobile_no",
-	"user_number",
-	"whatsapp_number",
-	"wa_number",
-	"number",
-	"wa_id",
-	"from",
-	"sender",
-	"contact_number",
-	"customer_mobile",
-	"customer_phone",
-	"mobile_number",
-	"q",
-}
-
-
-def _iter_nested_dicts(obj: object, depth: int = 0) -> list[dict]:
-	"""Return all dicts found inside nested dicts/lists up to depth 6 (outermost first)."""
-	if depth > 6:
-		return []
-	found: list[dict] = []
-	if isinstance(obj, dict):
-		found.append(obj)
-		# Handle [{key/name: ..., value: ...}] or {key: ..., value: ...} structures
-		k_alias = obj.get("key") or obj.get("name") or obj.get("param") or obj.get("label")
-		if isinstance(k_alias, str) and "value" in obj and not isinstance(obj["value"], (dict, list)):
-			found.append({k_alias: obj["value"]})
-		for v in obj.values():
-			if isinstance(v, (dict, list)):
-				found.extend(_iter_nested_dicts(v, depth + 1))
-	elif isinstance(obj, list):
-		for item in obj:
-			if isinstance(item, (dict, list)):
-				found.extend(_iter_nested_dicts(item, depth + 1))
-	return found
 
 
 def _redact_payload_for_log(obj: object, depth: int = 0) -> object:
@@ -1291,79 +1353,16 @@ def _redact_payload_for_log(obj: object, depth: int = 0) -> object:
 	return obj
 
 
-def _log_chatbot_payload_miss(endpoint: str, payload: dict, candidates: list[str]) -> None:
+def _log_chatbot_payload_miss(endpoint: str, payload: dict) -> None:
+	"""Best-effort audit trail for a 'customer not found' response, so a real
+	lookup miss can be told apart from an AskEva payload shape not yet handled."""
 	try:
 		frappe.log_error(
 			title=f"AskEva {endpoint} Lookup Miss",
-			message=json.dumps(
-				{
-					"endpoint": endpoint,
-					"extracted_candidates": candidates,
-					"payload": _redact_payload_for_log(payload),
-				},
-				default=str,
-				indent=2,
-			),
+			message=json.dumps(_redact_payload_for_log(payload), default=str, indent=2),
 		)
 	except Exception:
 		pass
-
-
-def _has_askeva_masked_test_phone(payload: dict) -> bool:
-	"""Detect AskEva's masked 'Sample Values for Testing' contact (e.g. '919495******')."""
-	for d in _iter_nested_dicts(payload):
-		for k, val in d.items():
-			if not isinstance(val, str):
-				continue
-			nk = _normalize_payload_key(k)
-			if (
-				nk in _PHONE_EXACT_KEYS
-				or any(tok in nk for tok in ("phone", "mobile", "whatsapp", "contact_number"))
-			) and "*" in val and any(ch.isdigit() for ch in val):
-				return True
-	return False
-
-
-def _extract_phone_candidates(payload: dict) -> list[str]:
-	"""Extract candidate phone strings recursively from flat params, nested dicts/lists, or Meta/AskEva webhooks."""
-	candidates = []
-
-	def _collect_from_dict(d: dict):
-		if not isinstance(d, dict):
-			return
-		normalized_items = [(_normalize_payload_key(k), v) for k, v in d.items()]
-		for nk, val in normalized_items:
-			if nk in _PHONE_EXACT_KEYS and isinstance(val, (str, int)) and len(_digits(val)) >= 10:
-				candidates.append(str(val).strip())
-		# Fallback for any dynamic AskEva parameter label containing phone/mobile/whatsapp
-		for nk, val in normalized_items:
-			if (
-				any(tok in nk for tok in ("phone", "mobile", "whatsapp"))
-				and "secondary" not in nk
-				and "alternate" not in nk
-				and isinstance(val, (str, int))
-				and len(_digits(val)) >= 10
-			):
-				candidates.append(str(val).strip())
-
-	for d in _iter_nested_dicts(payload):
-		_collect_from_dict(d)
-
-	# Also allow header fallback for Static Endpoints configured with a header variable
-	for hdr in ("X-Customer-Phone", "X-WhatsApp-Number", "X-Phone"):
-		val = _get_header_ci(hdr)
-		if val and len(_digits(val)) >= 10:
-			candidates.append(val)
-
-	# Deduplicate preserving order
-	seen = set()
-	unique = []
-	for c in candidates:
-		d10 = _digits(c)[-10:]
-		if len(d10) == 10 and d10 not in seen:
-			seen.add(d10)
-			unique.append(c)
-	return unique
 
 
 def _sql_clean_phone_expr(col: str) -> str:
@@ -1574,52 +1573,56 @@ def find_customer_by_phone_any(phone: str) -> dict | None:
 	}
 
 
+_SAMPLE_CUSTOMER = {
+	"status": "success",
+	"success": True,
+	"valid": True,
+	"isValid": True,
+	"found": True,
+	"dry_run": True,
+	"customer_id": "TEST-CUSTOMER",
+	"customer_name": "Sample Customer",
+	"mobile_no": "+91 9876543210",
+	"secondary_phone": "",
+	"matched_on": "sample_test",
+	"matched_phone": "+91 9876543210",
+	"email_id": "",
+	"address_line1": "",
+	"city": "",
+	"state": "",
+	"primary_contact": "",
+}
+
+
 @frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
 def validate_whatsapp_customer(phone: str | None = None, **kwargs: object) -> Response:
 	"""
-	AskEva Chatbot Validator endpoint.
-
-	Checks whether the WhatsApp mobile number matches a Customer's primary or secondary
-	contact in ERPNext. Returns flat JSON (200 if found, 404 if not found, 400 if phone
-	is missing/invalid) so AskEva Response Mapping can bind `customer_name`.
+	Bound to the chatbot's Validator node (the "Yes, continue" branch). AskEva
+	branches on the HTTP status here — 200 goes to "Validate Success" (so
+	`customer_name` is available for the greeting), anything else goes to
+	"Validate Failure" — so, unlike the Flow node below, the distinct
+	400/401/403/404 statuses are meaningful and kept.
 	"""
-	payload = _parse_chatbot_request_payload()
+	payload = _parse_askeva_request()
 	for k, v in kwargs.items():
 		if k != "cmd" and v is not None:
 			payload.setdefault(k, v)
 	if phone:
 		payload["phone"] = phone
-	auth_err = _verify_chatbot_request(payload)
-	if auth_err is not None:
-		return auth_err
 
-	candidates = _extract_phone_candidates(payload)
-	if not candidates and _has_askeva_masked_test_phone(payload):
-		return _json_response(
-			{
-				"status": "success",
-				"success": True,
-				"valid": True,
-				"isValid": True,
-				"found": True,
-				"dry_run": True,
-				"customer_id": "TEST-CUSTOMER",
-				"customer_name": "Sample Customer",
-				"mobile_no": "+91 9876543210",
-				"secondary_phone": "",
-				"matched_on": "sample_test",
-				"matched_phone": "+91 9876543210",
-				"email_id": "",
-				"address_line1": "",
-				"city": "",
-				"state": "",
-				"primary_contact": "",
-			},
-			status_code=200,
-		)
+	lookup = _build_lookup(payload)
 
-	if not candidates:
-		_log_chatbot_payload_miss("validate_whatsapp_customer", payload, candidates)
+	auth_error = _check_chatbot_auth(lookup)
+	if auth_error:
+		code, message = auth_error
+		return _json_response({"status": "error", "valid": False, "found": False, "message": message}, code)
+
+	phone_number = _get_phone(lookup)
+	if not phone_number and _is_askeva_sample_test(lookup):
+		return _json_response(_SAMPLE_CUSTOMER, 200)
+
+	if not phone_number:
+		_log_chatbot_payload_miss("validate_whatsapp_customer", payload)
 		return _json_response(
 			{
 				"status": "error",
@@ -1630,17 +1633,12 @@ def validate_whatsapp_customer(phone: str | None = None, **kwargs: object) -> Re
 				"customer_name": "",
 				"message": "Valid 10-digit WhatsApp mobile number is required (pass ?phone=... or JSON body).",
 			},
-			status_code=400,
+			400,
 		)
 
-	customer = None
-	for phone in candidates:
-		customer = find_customer_by_phone_any(phone)
-		if customer:
-			break
-
+	customer = find_customer_by_phone_any(phone_number)
 	if not customer:
-		_log_chatbot_payload_miss("validate_whatsapp_customer", payload, candidates)
+		_log_chatbot_payload_miss("validate_whatsapp_customer", payload)
 		return _json_response(
 			{
 				"status": "error",
@@ -1649,22 +1647,15 @@ def validate_whatsapp_customer(phone: str | None = None, **kwargs: object) -> Re
 				"isValid": False,
 				"found": False,
 				"customer_name": "",
-				"checked_phone": _format_whatsapp_display_phone(candidates[0]),
+				"checked_phone": _format_whatsapp_display_phone(phone_number),
 				"message": "Your number is not registered in our system.",
 			},
-			status_code=404,
+			404,
 		)
 
 	return _json_response(
-		{
-			"status": "success",
-			"success": True,
-			"valid": True,
-			"isValid": True,
-			"found": True,
-			**customer,
-		},
-		status_code=200,
+		{"status": "success", "success": True, "valid": True, "isValid": True, "found": True, **customer},
+		200,
 	)
 
 
@@ -1705,204 +1696,167 @@ def _ensure_whatsapp_ticket_status() -> str:
 	return WHATSAPP_TICKET_STATUS
 
 
+_SAMPLE_TICKET_CUSTOMER = {"customer_id": "TEST-CUSTOMER", "customer_name": "Sample Customer"}
+
+
+def _build_whatsapp_ticket(customer_info: dict, phone_number: str, lookup: dict):
+	"""Construct (but do not insert) the HD Ticket for a WhatsApp-raised request.
+
+	Captures subject, required spares and branch only; custom_machine_type_list
+	is intentionally left for the Chief Technician/Admin to fill in ERP later.
+	"""
+	doc = frappe.new_doc("HD Ticket")
+
+	# Helpdesk's HDTicket.before_validate() resets new-ticket status to the
+	# default Open status; this flag tells vin_chakra's fix_phone_numbers hook
+	# (custom/hd_ticket.py) to restore it to the WhatsApp status afterwards.
+	wa_status = _ensure_whatsapp_ticket_status()
+	doc.flags.whatsapp_ticket_status = wa_status
+	doc.status = wa_status
+
+	doc.customer = customer_info["customer_id"]
+	doc.custom_customer_name = _get_field(lookup, "customer_name") or customer_info.get("customer_name") or ""
+
+	if phone_number:
+		doc.custom_customer_mobile_number = _format_whatsapp_display_phone(phone_number)
+	elif customer_info.get("mobile_no"):
+		doc.custom_customer_mobile_number = customer_info["mobile_no"]
+
+	sec_phone = _get_field(lookup, "secondary_phone")
+	if sec_phone:
+		doc.custom__secondary_phone_number = _format_whatsapp_display_phone(sec_phone)
+
+	for canonical, fieldname in (
+		("address", "custom_address"),
+		("city", "custom_city__district_"),
+		("state", "custom_state"),
+	):
+		val = _get_field(lookup, canonical)
+		if val:
+			doc.set(fieldname, val)
+
+	# Date: always take the current date when ticket is created via WhatsApp
+	doc.custom_date = frappe.utils.nowdate()
+
+	# Call Type / Ticket Type: always Service for WhatsApp-raised tickets
+	service_type = _match_link_ignore_case("HD Ticket Type", "Service") or _match_link_ignore_case(
+		"HD Ticket Type", "Unspecified"
+	)
+	if service_type:
+		doc.ticket_type = service_type
+
+	raw_branch = _get_field(lookup, "branch")
+	matched_branch = _match_link_ignore_case("Branch", raw_branch, exclude_prefix="All ") if raw_branch else None
+	if matched_branch:
+		doc.custom_branch = matched_branch
+
+	spares = _get_field(lookup, "spares")
+	if spares:
+		doc.custom_required_spares = spares
+
+	desc = _get_field(lookup, "description")
+	if desc:
+		doc.description = desc
+
+	subject = _get_field(lookup, "subject")
+	if not subject and desc:
+		subject = desc[:140]
+	if not subject:
+		subject = f"WhatsApp Service Request - {doc.custom_customer_name or doc.customer}"
+	doc.subject = subject[:140]
+
+	return doc
+
+
 @frappe.whitelist(allow_guest=True, methods=["POST", "GET"])
 def create_ticket_from_whatsapp_flow(**kwargs: object) -> Response:
 	"""
-	Create a Service HD Ticket from an AskEva WhatsApp Flow form submission.
+	Bound to the chatbot's Flow node that fires once the customer submits the
+	"Raise a ticket" WhatsApp Flow form. Creates the HD Ticket and returns the
+	fields AskEva's Response Mapping reads back (ticket_no, etc.).
 
-	WhatsApp tickets capture subject, required spares, and branch only;
-	custom_machine_type_list is intentionally skipped (filled later in ERP by
-	Chief Technician/Admin), custom_date defaults to today's date, ticket_type
-	is fixed to 'Service', and status is set to 'WhatsApp'.
+	Always answers HTTP 200: this node only does Response Mapping — it has no
+	success/failure branches like the Validator node above — so a non-2xx
+	status just makes AskEva show a generic "API call failed" toast with no
+	useful detail. The real outcome travels in the body's "status" field instead.
 	"""
-	payload = _parse_chatbot_request_payload()
+	payload = _parse_askeva_request()
 	for k, v in kwargs.items():
 		if k != "cmd" and v is not None:
 			payload.setdefault(k, v)
-	auth_err = _verify_chatbot_request(payload)
-	if auth_err is not None:
-		return auth_err
 
-	# Merge nested flow submission dicts onto a flat view (outer/top-level keys win if duplicated)
-	fields = {}
-	for d in reversed(_iter_nested_dicts(payload)):
-		for k, v in d.items():
-			if not isinstance(v, (dict, list)):
-				fields[k] = v
-	norm_fields = {}
-	for k, v in fields.items():
-		nk = _normalize_payload_key(k)
-		norm_fields[nk] = v
-		if nk.startswith("flow_") and len(nk) > 5:
-			norm_fields.setdefault(nk[5:], v)
+	lookup = _build_lookup(payload)
 
-	def _pick_field(*keys: str) -> str:
-		for key in keys:
-			val = fields.get(key)
-			if val is None:
-				val = norm_fields.get(_normalize_payload_key(key))
-			if val not in (None, ""):
-				s = str(val).strip()
-				if s:
-					return s
-		return ""
+	auth_error = _check_chatbot_auth(lookup)
+	if auth_error:
+		return _json_response({"status": "error", "ticket_no": "", "message": auth_error[1]}, 200)
+
+	phone_number = _get_phone(lookup)
 
 	customer_info = None
-	explicit_customer = _pick_field("customer_id", "customer")
+	explicit_customer = _get_field(lookup, "customer_id")
 	if explicit_customer and frappe.db.exists("Customer", explicit_customer):
 		c_doc = frappe.get_doc("Customer", explicit_customer)
-		customer_info = {
-			"customer_id": c_doc.name,
-			"customer_name": c_doc.customer_name or c_doc.name,
-		}
+		customer_info = {"customer_id": c_doc.name, "customer_name": c_doc.customer_name or c_doc.name}
 
-	phone_candidates = _extract_phone_candidates(payload)
-	if not customer_info:
-		for phone in phone_candidates:
-			customer_info = find_customer_by_phone_any(phone)
-			if customer_info:
-				break
+	if not customer_info and phone_number:
+		customer_info = find_customer_by_phone_any(phone_number)
 
-	if not customer_info and not phone_candidates and _has_askeva_masked_test_phone(payload):
+	if not customer_info and not phone_number and _is_askeva_sample_test(lookup):
 		return _json_response(
 			{
 				"status": "success",
 				"dry_run": True,
 				"ticket_no": "SAMPLE-TICKET-001",
 				"ticket_id": "SAMPLE-TICKET-001",
-				"subject": _pick_field("subject", "issue", "problem") or "Sample_Subject",
-				"required_spares": _pick_field(
-					"custom_required_spares",
-					"required_spares",
-					"required_spare",
-					"spare_required",
-					"spares_required",
-					"spares",
-				) or "Sample_Spare Required",
-				"customer_id": "TEST-CUSTOMER",
-				"customer_name": "Sample Customer",
-				"branch": _pick_field("custom_branch", "branch") or "Head Office",
+				"subject": _get_field(lookup, "subject") or "Sample_Subject",
+				"required_spares": _get_field(lookup, "spares") or "Sample_Spare Required",
+				"customer_id": _SAMPLE_TICKET_CUSTOMER["customer_id"],
+				"customer_name": _SAMPLE_TICKET_CUSTOMER["customer_name"],
+				"branch": _get_field(lookup, "branch") or "Head Office",
 				"ticket_type": "Service",
 				"ticket_date": str(frappe.utils.nowdate()),
 				"ticket_status": WHATSAPP_TICKET_STATUS,
 				"message": "Dry-run sample response for AskEva API mapping.",
 			},
-			status_code=200,
+			200,
 		)
 
 	if not customer_info:
-		_log_chatbot_payload_miss("create_ticket_from_whatsapp_flow", payload, phone_candidates)
+		_log_chatbot_payload_miss("create_ticket_from_whatsapp_flow", payload)
 		return _json_response(
-			{
-				"status": "error",
-				"ticket_no": "",
-				"message": "Customer not registered for this WhatsApp number.",
-			},
-			status_code=404,
+			{"status": "error", "ticket_no": "", "message": "Customer not registered for this WhatsApp number."},
+			200,
 		)
 
 	orig_user = frappe.session.user
 	try:
 		frappe.set_user("Administrator")
-
-		wa_status = _ensure_whatsapp_ticket_status()
-
-		doc = frappe.new_doc("HD Ticket")
-		doc.flags.whatsapp_ticket_status = wa_status
-		doc.status = wa_status
-		doc.customer = customer_info["customer_id"]
-		doc.custom_customer_name = _pick_field("customer_name") or customer_info.get("customer_name") or ""
-
-		if phone_candidates:
-			doc.custom_customer_mobile_number = _format_whatsapp_display_phone(phone_candidates[0])
-		elif customer_info.get("mobile_no"):
-			doc.custom_customer_mobile_number = customer_info["mobile_no"]
-
-		sec_phone = _pick_field("secondary_phone", "custom__secondary_phone_number")
-		if sec_phone:
-			doc.custom__secondary_phone_number = _format_whatsapp_display_phone(sec_phone)
-
-		addr_val = _pick_field("address", "custom_address")
-		if addr_val:
-			doc.custom_address = addr_val
-		city_val = _pick_field("city", "custom_city__district_")
-		if city_val:
-			doc.custom_city__district_ = city_val
-		state_val = _pick_field("state", "custom_state")
-		if state_val:
-			doc.custom_state = state_val
-
-		# Date: always take the current date when ticket is created via WhatsApp
-		doc.custom_date = frappe.utils.nowdate()
-
-		# Call Type / Ticket Type: always Service for WhatsApp-raised tickets
-		service_type = _match_link_ignore_case("HD Ticket Type", "Service") or _match_link_ignore_case("HD Ticket Type", "Unspecified")
-		if service_type:
-			doc.ticket_type = service_type
-
-		# Branch
-		raw_branch = _pick_field("custom_branch", "branch")
-		matched_branch = _match_link_ignore_case("Branch", raw_branch, exclude_prefix="All ") if raw_branch else None
-		if matched_branch:
-			doc.custom_branch = matched_branch
-
-		# Required spares & optional description
-		spares = _pick_field(
-			"custom_required_spares",
-			"required_spares",
-			"required_spare",
-			"spare_required",
-			"spares_required",
-			"spares",
-		)
-		if spares:
-			doc.custom_required_spares = spares
-
-		desc = _pick_field("description", "remarks", "notes", "issue_details")
-		if desc:
-			doc.description = desc
-
-		# Intentionally skip custom_machine_type_list: Chief Technician / Admin will fill machine details in ERP later.
-
-		# Subject (reqd)
-		raw_subject = _pick_field("subject", "issue", "problem")
-		if not raw_subject and desc:
-			raw_subject = desc[:140]
-		if not raw_subject:
-			raw_subject = f"WhatsApp Service Request - {doc.custom_customer_name or doc.customer}"
-		doc.subject = raw_subject[:140]
-
+		doc = _build_whatsapp_ticket(customer_info, phone_number, lookup)
 		doc.insert(ignore_permissions=True)
 		frappe.local.message_log = []
 		frappe.db.commit()
-
-		return _json_response(
-			{
-				"status": "success",
-				"ticket_no": doc.name,
-				"ticket_id": doc.name,
-				"subject": doc.subject,
-				"required_spares": doc.get("custom_required_spares") or "",
-				"customer_id": doc.customer,
-				"customer_name": doc.custom_customer_name or customer_info["customer_name"],
-				"branch": doc.get("custom_branch") or "",
-				"ticket_type": doc.get("ticket_type") or "Service",
-				"ticket_date": str(doc.custom_date),
-				"ticket_status": doc.status,
-				"message": f"Support ticket {doc.name} created successfully.",
-			},
-			status_code=200,
-		)
 	except Exception as e:
 		frappe.db.rollback()
 		frappe.log_error(frappe.get_traceback(), "WhatsApp Flow Ticket Creation Failed")
-		return _json_response(
-			{
-				"status": "error",
-				"ticket_no": "",
-				"message": str(e),
-			},
-			status_code=400,
-		)
+		return _json_response({"status": "error", "ticket_no": "", "message": str(e)}, 200)
 	finally:
 		frappe.set_user(orig_user)
+
+	return _json_response(
+		{
+			"status": "success",
+			"ticket_no": doc.name,
+			"ticket_id": doc.name,
+			"subject": doc.subject,
+			"required_spares": doc.get("custom_required_spares") or "",
+			"customer_id": doc.customer,
+			"customer_name": doc.custom_customer_name or customer_info["customer_name"],
+			"branch": doc.get("custom_branch") or "",
+			"ticket_type": doc.get("ticket_type") or "Service",
+			"ticket_date": str(doc.custom_date),
+			"ticket_status": doc.status,
+			"message": f"Support ticket {doc.name} created successfully.",
+		},
+		200,
+	)
