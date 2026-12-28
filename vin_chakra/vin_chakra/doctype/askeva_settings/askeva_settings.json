@@ -22,7 +22,19 @@
   "include_pdf_link",
   "invoice_template_params",
   "invoice_message_template",
-  "outbound_help"
+  "outbound_help",
+  "otp_confirmation_section",
+  "enable_otp_secondary_whatsapp",
+  "otp_send_mode",
+  "otp_template_name",
+  "otp_template_language",
+  "otp_template_params",
+  "otp_message_template",
+  "otp_help",
+  "chatbot_section",
+  "enable_chatbot_api",
+  "chatbot_api_token",
+  "chatbot_help"
  ],
  "fields": [
   {
@@ -128,6 +140,82 @@
    "fieldname": "outbound_help",
    "fieldtype": "HTML",
    "options": "<div class=\"alert alert-info\" style=\"font-size:13px; line-height:1.6;\">\n  <strong>&#128172; Sales Invoice WhatsApp Notification Guide</strong><br>\n  When clicking <strong>Send Invoice</strong> on a Sales Invoice or inside the Technician Portal, the system contacts AskEva's <code>send-message</code> API.<br><br>\n  <strong>&#9888;&#65039; Meta 24-Hour Policy &amp; Send Modes:</strong><br>\n  &bull; <strong>Template Message (Recommended):</strong> Can be sent anytime, even outside the 24h customer window. Requires an approved Meta template.<br>\n  &bull; <strong>Direct Text Message:</strong> Only works if the customer has messaged your WhatsApp business number in the last 24 hours. Outside 24h, Meta rejects with <em>Session is not opened</em>.<br><br>\n  <strong>&#128221; Creating Templates in AskEva / Meta Dashboard:</strong><br>\n  Meta templates <strong>must</strong> use numbered variables like <code>{{1}}</code>, <code>{{2}}</code>, <code>{{3}}</code>. <em>Do not use named variables like {customer_name} in the Meta template editor, or Meta will reject it with INVALID_FORMAT.</em><br><br>\n  <strong>Supported Placeholders in Parameter Mapping:</strong><br>\n  &bull; <code>{customer_name}</code>: Customer or business name<br>\n  &bull; <code>{invoice_no}</code>: Sales Invoice number (e.g. SI/26/HR/001)<br>\n  &bull; <code>{amount}</code>: Formatted invoice grand total (e.g. &#8377;1,500.00)<br>\n  &bull; <code>{payment_mode}</code>: Mode of payment (UPI, Cash, etc.)<br>\n  &bull; <code>{technician_name}</code>: Assigned technician<br>\n  &bull; <code>{ticket_no}</code>: Linked HD Ticket ID<br>\n  &bull; <code>{company_name}</code>: Company name<br>\n  &bull; <code>{pdf_link}</code>: Secure public PDF download link\n</div>"
+  },
+  {
+   "fieldname": "otp_confirmation_section",
+   "fieldtype": "Section Break",
+   "label": "Ticket OTP Alternate-Number WhatsApp Confirmation"
+  },
+  {
+   "default": "1",
+   "description": "When enabled, sends a WhatsApp confirmation to the customer's primary mobile number whenever a Ticket Service OTP is sent to a secondary or other mobile number from the Technician Portal.",
+   "fieldname": "enable_otp_secondary_whatsapp",
+   "fieldtype": "Check",
+   "label": "Send Confirmation on Secondary / Alternate OTP"
+  },
+  {
+   "default": "Template Message",
+   "description": "Choose whether to send an approved Meta WhatsApp template (recommended for outside 24h window) or a direct text message.",
+   "fieldname": "otp_send_mode",
+   "fieldtype": "Select",
+   "label": "OTP Confirmation Send Mode",
+   "options": "Template Message\nDirect Text Message"
+  },
+  {
+   "default": "utility_notify",
+   "description": "Approved Meta WhatsApp template name in AskEva dashboard for OTP alternate-number confirmation.",
+   "fieldname": "otp_template_name",
+   "fieldtype": "Data",
+   "label": "OTP Confirmation Meta Template Name"
+  },
+  {
+   "default": "en",
+   "description": "Language code for the OTP confirmation template (e.g. en, ta, hi).",
+   "fieldname": "otp_template_language",
+   "fieldtype": "Data",
+   "label": "OTP Confirmation Template Language"
+  },
+  {
+   "default": "{customer_name}, {ticket_no}, {otp_phone}, {technician_name}",
+   "description": "Comma-separated list of placeholder tokens to map into Meta template body variables {{1}}, {{2}}, etc.<br>Available tokens: <code>{customer_name}</code>, <code>{ticket_no}</code>, <code>{otp_phone}</code>, <code>{primary_phone}</code>, <code>{technician_name}</code>, <code>{company_name}</code>, <code>{date}</code>, <code>{otp}</code>.",
+   "fieldname": "otp_template_params",
+   "fieldtype": "Small Text",
+   "label": "OTP Template Body Parameters Mapping"
+  },
+  {
+   "default": "Dear {customer_name},\n\nFor your service ticket {ticket_no}, the Service OTP has been sent to alternate mobile number {otp_phone} by technician {technician_name}.\n\nIf you did not request this, please contact {company_name} immediately.",
+   "description": "Message template with placeholders: {customer_name}, {ticket_no}, {otp_phone}, {primary_phone}, {technician_name}, {company_name}, {date}, {otp}",
+   "fieldname": "otp_message_template",
+   "fieldtype": "Text",
+   "label": "OTP Direct Text Message Template"
+  },
+  {
+   "fieldname": "otp_help",
+   "fieldtype": "HTML",
+   "options": "<div class=\"alert alert-info\" style=\"font-size:13px; line-height:1.6;\">\n  <strong>&#128274; Ticket OTP Alternate-Number Confirmation Guide</strong><br>\n  When a technician sends or resends the Service OTP from the <strong>Technician Portal</strong> to a <strong>Secondary</strong> or <strong>Other</strong> mobile number, this confirmation is automatically sent via WhatsApp to the customer's <strong>Primary Mobile Number</strong>.<br><br>\n  <strong>Supported Placeholders:</strong><br>\n  &bull; <code>{customer_name}</code>: Customer name<br>\n  &bull; <code>{ticket_no}</code>: HD Ticket ID<br>\n  &bull; <code>{otp_phone}</code>: Secondary / alternate number where the OTP SMS was sent<br>\n  &bull; <code>{primary_phone}</code>: Customer's primary mobile number receiving this WhatsApp confirmation<br>\n  &bull; <code>{technician_name}</code>: Technician who triggered the OTP<br>\n  &bull; <code>{company_name}</code>: Company name<br>\n  &bull; <code>{date}</code>: Current date<br>\n  &bull; <code>{otp}</code>: Generated 4-digit OTP (optional)\n</div>"
+  },
+  {
+   "fieldname": "chatbot_section",
+   "fieldtype": "Section Break",
+   "label": "Chatbot Validator & WhatsApp Flow Ticket Intake"
+  },
+  {
+   "default": "1",
+   "description": "Allow AskEva Chatbot Builder Validator & WhatsApp Flow endpoints to validate customers and create HD Tickets.",
+   "fieldname": "enable_chatbot_api",
+   "fieldtype": "Check",
+   "label": "Enable Chatbot & Flow APIs"
+  },
+  {
+   "description": "Secret token expected in request header <code>X-AskEva-Token</code> (or <code>Authorization: Bearer &lt;token&gt;</code>) when AskEva calls the Validator / Flow APIs.",
+   "fieldname": "chatbot_api_token",
+   "fieldtype": "Data",
+   "label": "Chatbot / Flow API Token"
+  },
+  {
+   "fieldname": "chatbot_help",
+   "fieldtype": "HTML",
+   "options": "<div class=\"alert alert-info\" style=\"font-size:13px; line-height:1.6;\">\n  <strong>&#129302; AskEva Chatbot Builder Endpoints</strong><br>\n  &bull; <strong>Customer Validator (GET or POST):</strong> <code>/api/method/vin_chakra.whatsapp_api.validate_whatsapp_customer</code><br>\n  &bull; <strong>WhatsApp Flow Ticket Creation (POST):</strong> <code>/api/method/vin_chakra.whatsapp_api.create_ticket_from_whatsapp_flow</code><br>\n  Pass header <code>X-AskEva-Token: &lt;Chatbot / Flow API Token&gt;</code> in AskEva Header Parameters.\n</div>"
   }
  ],
  "index_web_pages_for_search": 1,

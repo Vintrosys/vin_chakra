@@ -4,7 +4,7 @@ const TSR_IS_MANAGER = frappe.user.has_role("Agent Manager") || frappe.user.has_
 const TSR = { q: "", group: "", view: "all", page: 1, size: 25, open: {}, sel: {} };
 
 const TSR_STATUS = {
-	Open: ["Open", "open"], Working: ["In Progress", "work"], Pending: ["Pending", "pend"],
+	Open: ["Open", "open"], WhatsApp: ["WhatsApp", "done"], Working: ["In Progress", "work"], Pending: ["Pending", "pend"],
 	Resolved: ["Resolved", "done"], Closed: ["Closed", "closed"],
 };
 const TSR_VIEWS = {
@@ -40,7 +40,7 @@ frappe.query_reports["Technician Dashboard report"] = {
 		},
 		{
 			fieldname: "status", label: __("Status"), fieldtype: "Select",
-			options: "\nOpen\nWorking\nPending\nResolved\nClosed"
+			options: "\nOpen\nWhatsApp\nWorking\nPending\nResolved\nClosed"
 		},
 		{
 			fieldname: "priority", label: __("Priority"), fieldtype: "Select",

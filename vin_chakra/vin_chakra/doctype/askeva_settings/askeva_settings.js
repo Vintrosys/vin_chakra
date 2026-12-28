@@ -21,13 +21,18 @@ frappe.ui.form.on('AskEva Settings', {
 
 						let rowsHtml = templates.map(t => {
 							const isApproved = t.status === 'APPROVED';
+							const escName = frappe.utils.escape_html(t.name || '');
+							const escLang = frappe.utils.escape_html(t.language || '');
+							const escCat = frappe.utils.escape_html(t.category || '-');
+							const escStatus = frappe.utils.escape_html(t.status || '');
+							const escReason = frappe.utils.escape_html(t.rejected_reason || '');
 							let statusBadge = isApproved
 								? '<span class="badge badge-success" style="background:#15803d; color:#fff; padding:2px 8px; border-radius:10px;">APPROVED</span>'
-								: `<span class="badge badge-danger" style="background:#dc2626; color:#fff; padding:2px 8px; border-radius:10px;">${t.status}</span>`;
+								: `<span class="badge badge-danger" style="background:#dc2626; color:#fff; padding:2px 8px; border-radius:10px;">${escStatus}</span>`;
 
 							let details = '';
 							if (t.rejected_reason && t.rejected_reason !== 'NONE') {
-								details = `<div style="font-size:11px; color:#b91c1c; margin-top:2px;">Reason: <strong>${t.rejected_reason}</strong>${t.rejected_reason === 'INVALID_FORMAT' ? ' (Use {{1}}, {{2}} in Meta template body, not {name})' : ''}</div>`;
+								details = `<div style="font-size:11px; color:#b91c1c; margin-top:2px;">Reason: <strong>${escReason}</strong>${t.rejected_reason === 'INVALID_FORMAT' ? ' (Use {{1}}, {{2}} in Meta template body, not {name})' : ''}</div>`;
 							}
 
 							let docBadge = (t.has_document_header || t.header_format === 'DOCUMENT')
@@ -37,17 +42,26 @@ frappe.ui.form.on('AskEva Settings', {
 							return `
 								<tr style="border-bottom:1px solid #f1f5f9; ${!isApproved ? 'background:#fef2f2;' : ''}">
 									<td style="padding:10px 8px; font-weight:600; color:#1e293b;">
-										${t.name} ${docBadge}
+										${escName} ${docBadge}
 										${details}
 									</td>
-									<td style="padding:10px 8px; color:#475569;">${t.language}</td>
-									<td style="padding:10px 8px; color:#475569;">${t.category || '-'}</td>
+									<td style="padding:10px 8px; color:#475569;">${escLang}</td>
+									<td style="padding:10px 8px; color:#475569;">${escCat}</td>
 									<td style="padding:10px 8px;">${statusBadge}</td>
 									<td style="padding:10px 8px; color:#475569; font-size:12px;">${t.param_count} param(s)</td>
-									<td style="padding:10px 8px; text-align:right;">
-										<button class="btn btn-xs ${isApproved ? 'btn-primary' : 'btn-default'} select-tpl-btn" data-name="${t.name}" data-lang="${t.language}" data-status="${t.status}" data-has-doc="${t.has_document_header ? '1' : '0'}">
-											${isApproved ? __('Use Template') : __('Not Approved')}
-										</button>
+									<td style="padding:10px 8px; text-align:right; white-space:nowrap;">
+										${isApproved ? `
+											<button class="btn btn-xs btn-primary select-tpl-btn" data-target="invoice" data-name="${escName}" data-lang="${escLang}" data-status="${escStatus}">
+												${__('Use for Invoice')}
+											</button>
+											<button class="btn btn-xs btn-default select-tpl-btn" style="margin-left:4px;" data-target="otp" data-name="${escName}" data-lang="${escLang}" data-status="${escStatus}">
+												${__('Use for OTP')}
+											</button>
+										` : `
+											<button class="btn btn-xs btn-default select-tpl-btn" data-target="invoice" data-name="${escName}" data-lang="${escLang}" data-status="${escStatus}">
+												${__('Not Approved')}
+											</button>
+										`}
 									</td>
 								</tr>
 							`;
@@ -84,15 +98,31 @@ frappe.ui.form.on('AskEva Settings', {
 						});
 
 						d.$wrapper.on('click', '.select-tpl-btn', function() {
-							const tplStatus = $(this).data('status');
-							const tplName = $(this).data('name');
-							const tplLang = $(this).data('lang');
+							const tplStatus = $(this).attr('data-status');
+							const tplName = $(this).attr('data-name');
+							const tplLang = $(this).attr('data-lang');
+							const target = $(this).attr('data-target') || 'invoice';
 
 							if (tplStatus !== 'APPROVED') {
 								frappe.msgprint({
 									title: __('Template Not Approved'),
 									indicator: 'red',
-									message: __('Template "{0}" cannot be selected because its Meta status is <strong>{1}</strong>. Only <strong>APPROVED</strong> templates can be used to send WhatsApp messages.', [tplName, tplStatus])
+									message: __('Template "{0}" cannot be selected because its Meta status is <strong>{1}</strong>. Only <strong>APPROVED</strong> templates can be used to send WhatsApp messages.', [frappe.utils.escape_html(tplName), frappe.utils.escape_html(tplStatus)])
+								});
+								return;
+							}
+
+							if (target === 'otp') {
+								frm.set_value('enable_otp_secondary_whatsapp', 1);
+								frm.set_value('otp_send_mode', 'Template Message');
+								frm.set_value('otp_template_name', tplName);
+								if (tplLang) {
+									frm.set_value('otp_template_language', tplLang);
+								}
+								d.hide();
+								frappe.show_alert({
+									message: __('Template "{0}" selected for OTP Confirmation.', [tplName]),
+									indicator: 'green'
 								});
 								return;
 							}
@@ -107,7 +137,7 @@ frappe.ui.form.on('AskEva Settings', {
 							}
 							d.hide();
 							frappe.show_alert({
-								message: __('Template "{0}" selected.', [tplName]),
+								message: __('Template "{0}" selected for Sales Invoice.', [tplName]),
 								indicator: 'green'
 							});
 						});
@@ -123,9 +153,32 @@ frappe.ui.form.on('AskEva Settings', {
 				}
 			});
 		}, __('AskEva'));
+
+		frm.add_custom_button(__('Regenerate Chatbot Token'), function() {
+			const bytes = new Uint8Array(24);
+			window.crypto.getRandomValues(bytes);
+			const token = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+			frm.set_value('chatbot_api_token', token);
+			frappe.show_alert({
+				message: __('New Chatbot / Flow API Token generated. Click Save to apply.'),
+				indicator: 'blue'
+			});
+		}, __('AskEva'));
 	},
 
 	invoice_send_mode: function(frm) {
+		frm.trigger('toggle_mode_fields');
+	},
+
+	enable_otp_secondary_whatsapp: function(frm) {
+		frm.trigger('toggle_mode_fields');
+	},
+
+	otp_send_mode: function(frm) {
+		frm.trigger('toggle_mode_fields');
+	},
+
+	enable_chatbot_api: function(frm) {
 		frm.trigger('toggle_mode_fields');
 	},
 
@@ -135,5 +188,14 @@ frappe.ui.form.on('AskEva Settings', {
 		frm.toggle_display('invoice_message_template', !isTemplate);
 		// "Attach Invoice PDF" applies to both modes (as a document in Direct Text mode).
 		frm.toggle_display('include_pdf_link', true);
+
+		const otpEnabled = Boolean(frm.doc.enable_otp_secondary_whatsapp);
+		const isOtpTemplate = (frm.doc.otp_send_mode || 'Template Message') === 'Template Message';
+		frm.toggle_display('otp_send_mode', otpEnabled);
+		frm.toggle_display(['otp_template_name', 'otp_template_language', 'otp_template_params'], otpEnabled && isOtpTemplate);
+		frm.toggle_display('otp_message_template', otpEnabled && !isOtpTemplate);
+
+		const chatbotEnabled = Boolean(frm.doc.enable_chatbot_api);
+		frm.toggle_display('chatbot_api_token', chatbotEnabled);
 	}
 });

@@ -114,6 +114,13 @@ def sync_customer_details(doc):
 
 def fix_phone_numbers(doc, method=None):
 	"""Ensure phone fields have a country code and customer details are aligned before validation."""
+	# Helpdesk's HDTicket.before_validate() overwrites new ticket status to default_open_status ('Open').
+	# Restore WhatsApp flow status when explicitly flagged.
+	wa_status = doc.flags.get("whatsapp_ticket_status")
+	if wa_status and frappe.db.exists("HD Ticket Status", wa_status):
+		doc.status = wa_status
+		doc.status_category = frappe.db.get_value("HD Ticket Status", wa_status, "category") or "Open"
+
 	sync_customer_details(doc)
 
 	phone_fields = [df.fieldname for df in doc.meta.fields if df.fieldtype == "Phone"]

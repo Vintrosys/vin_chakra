@@ -28,6 +28,12 @@ class TestAskEvaInvoiceDispatch(unittest.TestCase):
 		self.orig_send_mode = s.invoice_send_mode
 		self.orig_template = s.invoice_template_name
 		self.orig_include_pdf = s.include_pdf_link
+		self.orig_otp_enabled = s.get("enable_otp_secondary_whatsapp")
+		self.orig_otp_send_mode = s.get("otp_send_mode")
+		self.orig_otp_template = s.get("otp_template_name")
+		self.orig_otp_params = s.get("otp_template_params")
+		self.orig_chatbot_enabled = s.get("enable_chatbot_api")
+		self.orig_chatbot_token = s.get("chatbot_api_token")
 
 		s.enabled = 1
 		s.api_token = TEST_API_TOKEN
@@ -35,6 +41,12 @@ class TestAskEvaInvoiceDispatch(unittest.TestCase):
 		s.invoice_template_name = "service_invoice_with_pdf"
 		s.invoice_template_params = "{customer_name}, {ticket_no}, {amount}, {payment_mode}, {technician_name}"
 		s.include_pdf_link = 1
+		s.enable_otp_secondary_whatsapp = 1
+		s.otp_send_mode = "Template Message"
+		s.otp_template_name = "utility_notify"
+		s.otp_template_params = "{customer_name}, {ticket_no}, {otp_phone}, {technician_name}"
+		s.enable_chatbot_api = 1
+		s.chatbot_api_token = "test_chatbot_secret_12345"
 		s.save(ignore_permissions=True)
 		frappe.db.commit()
 
@@ -58,6 +70,12 @@ class TestAskEvaInvoiceDispatch(unittest.TestCase):
 			s.invoice_send_mode = self.orig_send_mode or "Template Message"
 			s.invoice_template_name = self.orig_template or ""
 			s.include_pdf_link = self.orig_include_pdf
+			s.enable_otp_secondary_whatsapp = self.orig_otp_enabled
+			s.otp_send_mode = self.orig_otp_send_mode or "Template Message"
+			s.otp_template_name = self.orig_otp_template or "utility_notify"
+			s.otp_template_params = self.orig_otp_params or "{customer_name}, {ticket_no}, {otp_phone}, {technician_name}"
+			s.enable_chatbot_api = self.orig_chatbot_enabled
+			s.chatbot_api_token = self.orig_chatbot_token or ""
 			s.save(ignore_permissions=True)
 			frappe.db.commit()
 		except Exception:
@@ -200,3 +218,264 @@ class TestAskEvaInvoiceDispatch(unittest.TestCase):
 		self.assertNotIn("\n", clean)
 		self.assertNotIn("\r", clean)
 		self.assertNotIn("\t", clean)
+
+	# ── Ticket helper for OTP confirmation tests ───────────────────────────────
+	def _patch_missing_employee_core_team(self):
+		if not frappe.db.has_column("Employee", "custom_assign_to_core_team"):
+			p = patch("vin_chakra.vin_chakra.custom.employee.get_core_assignees", return_value=[])
+			p.start()
+			self.addCleanup(p.stop)
+
+	def _make_ticket(self, primary_phone="9840123456", secondary_phone="9123456789"):
+		self._patch_missing_employee_core_team()
+		cust = frappe.new_doc("Customer")
+		cust.customer_name = "ZZ Test WA Ticket Customer"
+		cust.mobile_no = primary_phone
+		cust.custom_secondary_phone = secondary_phone
+		cust.flags.ignore_mandatory = True
+		cust.insert(ignore_permissions=True)
+		self._cleanup.append(("Customer", cust.name))
+
+		t = frappe.new_doc("HD Ticket")
+		t.subject = "ZZ Test OTP Confirmation Ticket"
+		t.customer = cust.name
+		t.custom_customer_name = cust.customer_name
+		t.custom_customer_mobile_number = f"+91-{primary_phone}"
+		t.custom__secondary_phone_number = f"+91-{secondary_phone}"
+		t.custom_date = frappe.utils.nowdate()
+		t.custom_service_otp = "4321"
+		t.flags.ignore_mandatory = True
+		t.insert(ignore_permissions=True)
+		self._cleanup.append(("HD Ticket", t.name))
+		frappe.db.commit()
+		return t
+
+	def test_otp_secondary_confirmation_template_mode(self):
+		t = self._make_ticket()
+		with patch("requests.post") as mock_post:
+			mock_post.return_value = self._mock_ok()
+			res = whatsapp_api.send_otp_secondary_whatsapp_confirmation(
+				ticket=t,
+				primary_phone="9840123456",
+				otp_phone="9123456789",
+				technician_name="Ramesh",
+			)
+
+		self.assertEqual(res.get("status"), "success")
+		mock_post.assert_called_once()
+		payload = mock_post.call_args.kwargs["json"]
+		self.assertEqual(payload["to"], "919840123456")
+		self.assertEqual(payload["type"], "template")
+		self.assertEqual(payload["template"]["name"], "utility_notify")
+		self.assertEqual(payload["parameters"][0], "ZZ Test WA Ticket Customer")
+		self.assertEqual(payload["parameters"][1], t.name)
+		self.assertEqual(payload["parameters"][2], "+91-9123456789")
+		self.assertEqual(payload["parameters"][3], "Ramesh")
+		components = payload["template"]["components"]
+		self.assertFalse(any(c.get("type") == "header" for c in components))
+
+	def test_otp_secondary_confirmation_direct_text_mode(self):
+		s = frappe.get_single("AskEva Settings")
+		s.otp_send_mode = "Direct Text Message"
+		s.save(ignore_permissions=True)
+
+		t = self._make_ticket()
+		with patch("requests.post") as mock_post:
+			mock_post.return_value = self._mock_ok()
+			res = whatsapp_api.send_otp_secondary_whatsapp_confirmation(
+				ticket=t,
+				primary_phone="+91-9840123456",
+				otp_phone="9988776655",
+				technician_name="Ramesh",
+			)
+
+		self.assertEqual(res.get("status"), "success")
+		payload = mock_post.call_args.kwargs["json"]
+		self.assertEqual(payload["to"], "919840123456")
+		self.assertEqual(payload["type"], "text")
+		self.assertIn("+91-9988776655", payload["text"]["body"])
+		self.assertIn(str(t.name), payload["text"]["body"])
+
+	def test_otp_secondary_confirmation_skips_same_number_and_disabled(self):
+		t = self._make_ticket()
+		with patch("requests.post") as mock_post:
+			res_same = whatsapp_api.send_otp_secondary_whatsapp_confirmation(
+				ticket=t,
+				primary_phone="+91-9840123456",
+				otp_phone="9840123456",
+			)
+			self.assertEqual(res_same.get("status"), "skipped")
+			self.assertEqual(res_same.get("reason"), "same_as_primary")
+
+			s = frappe.get_single("AskEva Settings")
+			s.enable_otp_secondary_whatsapp = 0
+			s.save(ignore_permissions=True)
+
+			res_disabled = whatsapp_api.send_otp_secondary_whatsapp_confirmation(
+				ticket=t,
+				primary_phone="9840123456",
+				otp_phone="9123456789",
+			)
+			self.assertEqual(res_disabled.get("status"), "skipped")
+			self.assertEqual(res_disabled.get("reason"), "disabled")
+			mock_post.assert_not_called()
+
+	def test_resend_otp_secondary_vs_primary_triggers_whatsapp(self):
+		from vin_chakra import technician_api
+
+		t = self._make_ticket()
+		with patch.object(technician_api, "_send_otp_sms", return_value=True), patch("requests.post") as mock_post:
+			mock_post.return_value = self._mock_ok()
+
+			# Primary number: SMS sent, NO WhatsApp confirmation
+			res_prim = technician_api.resend_otp(
+				ticket_name=t.name,
+				otp_phone_type="primary",
+				selected_phone="+91-9840123456",
+			)
+			self.assertEqual(res_prim.get("status"), "success")
+			self.assertFalse(res_prim.get("whatsapp_confirmation_sent"))
+			mock_post.assert_not_called()
+
+			# Secondary / other number: SMS sent AND WhatsApp confirmation sent to primary
+			res_sec = technician_api.resend_otp(
+				ticket_name=t.name,
+				otp_phone_type="secondary",
+				secondary_phone="9988776655",
+				selected_phone="9988776655",
+			)
+			self.assertEqual(res_sec.get("status"), "success")
+			self.assertTrue(res_sec.get("whatsapp_confirmation_sent"))
+			mock_post.assert_called_once()
+			self.assertEqual(mock_post.call_args.kwargs["json"]["to"], "919840123456")
+
+	def test_technician_checkin_secondary_sends_whatsapp_confirmation(self):
+		from vin_chakra import technician_api
+
+		t = self._make_ticket()
+		with (
+			patch.object(technician_api, "_verify_day_attendance", return_value=True),
+			patch.object(technician_api, "_send_otp_sms", return_value=True),
+			patch("requests.post") as mock_post,
+		):
+			mock_post.return_value = self._mock_ok()
+			res = technician_api.technician_checkin(
+				ticket_name=t.name,
+				latitude=13.0827,
+				longitude=80.2707,
+				otp_phone_type="secondary",
+				secondary_phone="9123456789",
+				selected_phone="9123456789",
+			)
+
+		self.assertEqual(res.get("status"), "success")
+		self.assertTrue(res.get("otp_sent"))
+		self.assertTrue(res.get("whatsapp_confirmation_sent"))
+		mock_post.assert_called_once()
+		payload = mock_post.call_args.kwargs["json"]
+		self.assertEqual(payload["to"], "919840123456")
+		self.assertEqual(payload["parameters"][2], "+91-9123456789")
+
+	# ── AskEva Chatbot Validator & Flow Ticket Creation ─────────────────────────
+	def _make_customer_with_contact(self, name="ZZ Chatbot Cust", primary="9840112233", secondary="9840445566", contact_sec="9840778899"):
+		cust = frappe.new_doc("Customer")
+		cust.customer_name = name
+		cust.mobile_no = primary
+		cust.custom_secondary_phone = secondary
+		cust.flags.ignore_mandatory = True
+		cust.insert(ignore_permissions=True)
+		self._cleanup.append(("Customer", cust.name))
+
+		ct = frappe.new_doc("Contact")
+		ct.first_name = name
+		ct.append("phone_nos", {"phone": primary, "is_primary_mobile_no": 1})
+		ct.append("phone_nos", {"phone": contact_sec, "is_primary_mobile_no": 0})
+		ct.append("links", {"link_doctype": "Customer", "link_name": cust.name})
+		ct.insert(ignore_permissions=True)
+		self._cleanup.append(("Contact", ct.name))
+
+		frappe.db.set_value("Customer", cust.name, "customer_primary_contact", ct.name, update_modified=False)
+		frappe.db.commit()
+		return cust
+
+	def test_validate_whatsapp_customer_matches_primary_and_secondary(self):
+		import json as _json
+
+		cust = self._make_customer_with_contact()
+		frappe.set_user("Guest")
+		try:
+			# Missing token -> 401
+			resp_unauth = whatsapp_api.validate_whatsapp_customer(phone="9840112233")
+			self.assertEqual(resp_unauth.status_code, 401)
+
+			# Primary mobile match -> 200 flat JSON
+			resp_prim = whatsapp_api.validate_whatsapp_customer(phone="919840112233", token="test_chatbot_secret_12345")
+			self.assertEqual(resp_prim.status_code, 200)
+			data_prim = _json.loads(resp_prim.get_data(as_text=True))
+			self.assertTrue(data_prim["found"])
+			self.assertEqual(data_prim["customer_id"], cust.name)
+			self.assertEqual(data_prim["customer_name"], "ZZ Chatbot Cust")
+			self.assertEqual(data_prim["matched_on"], "customer_primary")
+
+			# Customer.custom_secondary_phone match -> 200
+			resp_sec = whatsapp_api.validate_whatsapp_customer(phone="+91-9840445566", token="test_chatbot_secret_12345")
+			self.assertEqual(resp_sec.status_code, 200)
+			data_sec = _json.loads(resp_sec.get_data(as_text=True))
+			self.assertEqual(data_sec["customer_id"], cust.name)
+			self.assertEqual(data_sec["matched_on"], "customer_secondary")
+
+			# Contact secondary phone match -> 200
+			resp_ct = whatsapp_api.validate_whatsapp_customer(phone="9840778899", token="test_chatbot_secret_12345")
+			self.assertEqual(resp_ct.status_code, 200)
+			data_ct = _json.loads(resp_ct.get_data(as_text=True))
+			self.assertEqual(data_ct["customer_id"], cust.name)
+			self.assertEqual(data_ct["matched_on"], "contact_secondary")
+
+			# Unregistered number -> 404
+			resp_miss = whatsapp_api.validate_whatsapp_customer(phone="9000012345", token="test_chatbot_secret_12345")
+			self.assertEqual(resp_miss.status_code, 404)
+			data_miss = _json.loads(resp_miss.get_data(as_text=True))
+			self.assertFalse(data_miss["found"])
+			self.assertEqual(data_miss["customer_name"], "")
+		finally:
+			frappe.set_user("Administrator")
+
+	def test_create_ticket_from_whatsapp_flow(self):
+		import json as _json
+
+		self._patch_missing_employee_core_team()
+		cust = self._make_customer_with_contact(name="ZZ Flow Ticket Cust", primary="9840223344", secondary="9840556677")
+		branch = frappe.db.get_value("Branch", {"name": ["not like", "All %"]}, "name")
+		frappe.set_user("Guest")
+		try:
+			resp = whatsapp_api.create_ticket_from_whatsapp_flow(
+				token="test_chatbot_secret_12345",
+				phone="919840556677",
+				subject="Thread cutting issue",
+				required_spares="Rotary Hook, Bobbin Case",
+				branch=branch or "",
+				# Even if caller passes another ticket_type or machine fields, WhatsApp enforces Service and skips machines
+				ticket_type="Installation",
+				machine_type="SOME-ITEM",
+			)
+			self.assertEqual(resp.status_code, 200)
+			data = _json.loads(resp.get_data(as_text=True))
+			self.assertEqual(data["status"], "success")
+			self.assertEqual(data["ticket_status"], "WhatsApp")
+			self.assertEqual(data["ticket_type"], "Service")
+			self.assertTrue(data["ticket_no"])
+			self._cleanup.append(("HD Ticket", data["ticket_no"]))
+
+			t = frappe.get_doc("HD Ticket", data["ticket_no"])
+			self.assertEqual(t.customer, cust.name)
+			self.assertEqual(t.custom_customer_name, "ZZ Flow Ticket Cust")
+			self.assertEqual(t.subject, "Thread cutting issue")
+			self.assertEqual(t.custom_required_spares, "Rotary Hook, Bobbin Case")
+			if branch:
+				self.assertEqual(t.custom_branch, branch)
+			self.assertEqual(str(t.custom_date), frappe.utils.nowdate())
+			self.assertEqual(t.ticket_type, "Service")
+			self.assertEqual(t.status, "WhatsApp")
+			self.assertEqual(t.custom_machine_type_list, [])
+		finally:
+			frappe.set_user("Administrator")

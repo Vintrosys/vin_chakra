@@ -23,6 +23,7 @@ import requests
 import frappe
 from frappe import _
 from frappe.rate_limiter import rate_limit
+from werkzeug.wrappers import Response
 
 # How long a signed invoice-PDF download link stays valid (seconds). 30 days.
 PDF_LINK_TTL = 30 * 24 * 60 * 60
@@ -654,6 +655,7 @@ def dispatch_askeva_whatsapp(
 					pass
 
 			# User-friendly clarifications for common WhatsApp / AskEva responses
+		if not is_success:
 			if "encoding" in error_detail and "Received 'hex'" in error_detail:
 				error_detail = (
 					"Invalid AskEva API Token format (odd length hex error). "
@@ -683,7 +685,6 @@ def dispatch_askeva_whatsapp(
 					"Please configure 'Public Base URL' in AskEva Settings (e.g. your public domain or ngrok tunnel URL)."
 				)
 
-		if not is_success:
 			masked_token = f"{api_token[:4]}...{api_token[-4:]}" if len(api_token) > 8 else "***"
 			frappe.log_error(
 				f"AskEva Dispatch Failed to +{whatsapp_number}\nURL: {api_url}\nToken: {masked_token}\nStatus: {resp.status_code}\nResponse: {resp_text}\nPayload:\n{json.dumps(payload, indent=2)}",
@@ -695,9 +696,14 @@ def dispatch_askeva_whatsapp(
 				"number": whatsapp_number
 			}
 
+		default_msg = (
+			f"Invoice successfully sent to +{whatsapp_number} via WhatsApp."
+			if not reference_doctype or reference_doctype == "Sales Invoice"
+			else f"WhatsApp confirmation successfully sent to +{whatsapp_number}."
+		)
 		return {
 			"status": "success",
-			"message": f"Invoice successfully sent to +{whatsapp_number} via WhatsApp.",
+			"message": default_msg,
 			"number": whatsapp_number,
 			"payload": payload
 		}
@@ -964,3 +970,791 @@ def get_askeva_templates() -> dict:
 			"status": "error",
 			"message": f"Failed to connect to AskEva: {str(e)}"
 		}
+
+
+# ---------------------------------------------------------------------------
+# Outbound WhatsApp Confirmation (Ticket OTP Sent to Alternate Number)
+# ---------------------------------------------------------------------------
+
+DEFAULT_OTP_CONFIRMATION_TEMPLATE = (
+	"Dear {customer_name},\n\n"
+	"For your service ticket {ticket_no}, the Service OTP has been sent to alternate mobile number {otp_phone} "
+	"by technician {technician_name}.\n\n"
+	"If you did not request this, please contact {company_name} immediately."
+)
+
+DEFAULT_OTP_TEMPLATE_PARAMS = "{customer_name}, {ticket_no}, {otp_phone}, {technician_name}"
+
+
+def is_otp_secondary_whatsapp_enabled() -> bool:
+	"""Return True when AskEva is enabled and configured to confirm alternate-number OTPs."""
+	try:
+		settings = frappe.get_single("AskEva Settings")
+		has_token = bool(
+			settings.get_password("api_token", raise_exception=False)
+			or settings.get_password("webhook_token", raise_exception=False)
+		)
+		return bool(settings.enabled and settings.get("enable_otp_secondary_whatsapp") and has_token)
+	except Exception:
+		return False
+
+
+def _format_whatsapp_display_phone(phone: str) -> str:
+	digits = _digits(phone)
+	if len(digits) >= 10:
+		return f"+91-{digits[-10:]}"
+	return (phone or "").strip()
+
+
+def _build_otp_confirmation_context(ticket, primary_phone: str, otp_phone: str, technician_name: str = None) -> dict:
+	"""Build placeholder context for secondary/alternate-number OTP WhatsApp confirmation."""
+	cust_name = ticket.get("custom_customer_name")
+	if not cust_name and ticket.get("customer"):
+		cust_name = frappe.db.get_value("Customer", ticket.customer, "customer_name") or ticket.customer
+	cust_name = (cust_name or "Customer").strip()
+
+	tech_name = (technician_name or "").strip()
+	if not tech_name:
+		user = frappe.session.user
+		if user and user not in ("Guest", "Administrator"):
+			tech_name = frappe.db.get_value("Employee", {"user_id": user, "status": "Active"}, "employee_name")
+		if not tech_name and user and user != "Guest":
+			tech_name = frappe.utils.get_fullname(user)
+		tech_name = (tech_name or "Technician").strip()
+
+	company_name = (
+		frappe.defaults.get_user_default("Company")
+		or frappe.db.get_single_value("Global Defaults", "default_company")
+		or "Sree Chakra Sewing Systems"
+	)
+
+	return {
+		"customer_name": cust_name,
+		"ticket_no": ticket.name,
+		"otp_phone": _format_whatsapp_display_phone(otp_phone),
+		"primary_phone": _format_whatsapp_display_phone(primary_phone),
+		"technician_name": tech_name,
+		"company_name": company_name,
+		"date": frappe.utils.formatdate(frappe.utils.nowdate()),
+		"otp": (ticket.get("custom_service_otp") or "").strip(),
+	}
+
+
+def _render_placeholders(template: str, ctx: dict, fallback_empty: str = "") -> str:
+	rendered = template or ""
+	for k, v in ctx.items():
+		val = str(v) if v not in (None, "") else fallback_empty
+		rendered = rendered.replace(f"{{{k}}}", val)
+	return rendered
+
+
+def send_otp_secondary_whatsapp_confirmation(
+	ticket,
+	primary_phone: str,
+	otp_phone: str,
+	technician_name: str = None,
+) -> dict:
+	"""Send a WhatsApp confirmation to the customer's primary number when OTP is sent to a secondary/other number."""
+	if isinstance(ticket, str):
+		ticket = frappe.get_doc("HD Ticket", ticket)
+
+	primary_digits = _digits(primary_phone)
+	otp_digits = _digits(otp_phone)
+	if len(primary_digits) < 10 or len(otp_digits) < 10:
+		return {"status": "skipped", "reason": "invalid_phone"}
+
+	if primary_digits[-10:] == otp_digits[-10:]:
+		return {"status": "skipped", "reason": "same_as_primary"}
+
+	settings = frappe.get_single("AskEva Settings")
+	if not settings.enabled or not settings.get("enable_otp_secondary_whatsapp"):
+		return {"status": "skipped", "reason": "disabled"}
+
+	ctx = _build_otp_confirmation_context(ticket, primary_phone, otp_phone, technician_name=technician_name)
+	send_mode = settings.get("otp_send_mode") or "Template Message"
+
+	if send_mode == "Template Message":
+		t_name = (settings.get("otp_template_name") or "").strip()
+		if not t_name:
+			return {
+				"status": "error",
+				"message": _("OTP Confirmation Meta Template Name is not configured in AskEva Settings.")
+			}
+		lang = (settings.get("otp_template_language") or settings.default_language_code or "en").strip()
+		param_string = (settings.get("otp_template_params") or DEFAULT_OTP_TEMPLATE_PARAMS).strip()
+		param_tokens = [p.strip() for p in param_string.split(",") if p.strip()]
+		param_values = [_render_placeholders(token, ctx, fallback_empty="N/A") for token in param_tokens]
+		rendered_text = None
+	else:
+		t_name = None
+		lang = None
+		param_values = None
+		direct_template = settings.get("otp_message_template") or DEFAULT_OTP_CONFIRMATION_TEMPLATE
+		rendered_text = _render_placeholders(direct_template, ctx, fallback_empty="N/A").strip()
+
+	res = dispatch_askeva_whatsapp(
+		to_number=primary_digits[-10:],
+		send_mode=send_mode,
+		template_name=t_name,
+		template_language=lang,
+		parameters=param_values,
+		text_message=rendered_text,
+		media_url=None,
+		reference_doctype="HD Ticket",
+		reference_name=ticket.name,
+	)
+
+	if res.get("status") == "success":
+		try:
+			esc_wa_num = frappe.utils.escape_html(str(res.get("number") or ""))
+			esc_otp_phone = frappe.utils.escape_html(ctx["otp_phone"])
+			esc_mode = frappe.utils.escape_html(
+				f"template '{t_name}'" if send_mode == "Template Message" else "direct text message"
+			)
+			ticket.add_comment(
+				"Comment",
+				(
+					f"<b>WhatsApp Confirmation Sent</b><br>"
+					f"Customer primary mobile <code>+{esc_wa_num}</code> was notified via WhatsApp ({esc_mode}) "
+					f"that Service OTP was sent to alternate mobile <code>{esc_otp_phone}</code>."
+				),
+			)
+			frappe.db.commit()
+		except Exception:
+			pass
+
+	return res
+
+
+# ---------------------------------------------------------------------------
+# AskEva Chatbot Validator & WhatsApp Flow Ticket Intake
+# ---------------------------------------------------------------------------
+
+def _json_response(payload: dict, status_code: int = 200) -> Response:
+	"""Return a raw flat JSON Response (bypassing Frappe's {'message': ...} wrapper)."""
+	return Response(
+		response=json.dumps(payload, default=str),
+		status=status_code,
+		mimetype="application/json",
+	)
+
+
+def _get_header_ci(header_name: str) -> str:
+	req = getattr(frappe.local, "request", None)
+	if not req or not getattr(req, "headers", None):
+		return ""
+	return (req.headers.get(header_name) or "").strip()
+
+
+def _parse_chatbot_request_payload() -> dict:
+	"""Merge query/form params and raw JSON body (including nested AskEva/Meta flow JSON)."""
+	payload = {}
+	form = getattr(frappe, "form_dict", None) or {}
+	for k, v in form.items():
+		if k != "cmd":
+			payload[k] = v
+
+	req = getattr(frappe.local, "request", None)
+	if req is not None:
+		try:
+			raw = req.get_data(as_text=True) or ""
+			if raw.strip().startswith("{"):
+				body = json.loads(raw)
+				if isinstance(body, dict):
+					payload.update(body)
+		except Exception:
+			pass
+
+	for nested_key in ("data", "flow_response", "response_json"):
+		val = payload.get(nested_key)
+		if isinstance(val, str) and val.strip().startswith("{"):
+			try:
+				parsed = json.loads(val)
+				if isinstance(parsed, dict):
+					payload[nested_key] = parsed
+			except Exception:
+				pass
+
+	return payload
+
+
+def _verify_chatbot_request(payload: dict) -> Response | None:
+	"""Check enable_chatbot_api and optional chatbot_api_token. Returns an error Response or None."""
+	settings = frappe.get_single("AskEva Settings")
+	if not settings.get("enable_chatbot_api"):
+		return _json_response(
+			{
+				"status": "error",
+				"valid": False,
+				"found": False,
+				"message": "Chatbot & Flow APIs are disabled in AskEva Settings.",
+			},
+			status_code=403,
+		)
+
+	expected = (settings.get("chatbot_api_token") or "").strip()
+	if not expected:
+		return None
+
+	supplied = (
+		_get_header_ci("X-AskEva-Token")
+		or _get_header_ci("X-API-Key")
+		or _get_header_ci("X-Webhook-Token")
+	)
+	if not supplied:
+		auth = _get_header_ci("Authorization")
+		if auth.lower().startswith("bearer "):
+			supplied = auth[7:].strip()
+	if not supplied:
+		supplied = str(payload.get("token") or "").strip()
+
+	if not supplied or not hmac.compare_digest(supplied, expected):
+		return _json_response(
+			{
+				"status": "error",
+				"valid": False,
+				"found": False,
+				"message": "Unauthorized: invalid or missing X-AskEva-Token header.",
+			},
+			status_code=401,
+		)
+
+	return None
+
+
+def _extract_phone_candidates(payload: dict) -> list[str]:
+	"""Extract candidate phone strings from flat params, nested dicts, or Meta/AskEva webhooks."""
+	phone_keys = (
+		"phone",
+		"mobile",
+		"mobile_no",
+		"phone_number",
+		"whatsapp_number",
+		"wa_number",
+		"number",
+		"wa_id",
+		"userNumber",
+		"from",
+		"sender",
+		"contact_number",
+		"customer_mobile",
+		"mobile_number",
+		"q",
+	)
+	candidates = []
+
+	def _collect_from_dict(d: dict):
+		if not isinstance(d, dict):
+			return
+		for key in phone_keys:
+			val = d.get(key)
+			if isinstance(val, (str, int)) and len(_digits(val)) >= 10:
+				candidates.append(str(val).strip())
+
+	_collect_from_dict(payload)
+
+	for nested_key in ("data", "contact", "customer", "user", "sender", "payload", "flow_response", "response_json"):
+		if isinstance(payload.get(nested_key), dict):
+			_collect_from_dict(payload[nested_key])
+
+	# Meta Cloud API / AskEva webhook nested arrays
+	for list_key, item_key in (("contacts", "wa_id"), ("contacts", "phone"), ("messages", "from")):
+		items = payload.get(list_key)
+		if isinstance(items, list) and items and isinstance(items[0], dict):
+			val = items[0].get(item_key)
+			if val and len(_digits(val)) >= 10:
+				candidates.append(str(val).strip())
+
+	entries = payload.get("entry")
+	if isinstance(entries, list):
+		for entry in entries:
+			changes = entry.get("changes") if isinstance(entry, dict) else None
+			if not isinstance(changes, list):
+				continue
+			for change in changes:
+				value = change.get("value") if isinstance(change, dict) else None
+				if isinstance(value, dict):
+					_extract_nested = _extract_phone_candidates(value)
+					candidates.extend(_extract_nested)
+
+	# Also allow header fallback for Static Endpoints configured with a header variable
+	for hdr in ("X-Customer-Phone", "X-WhatsApp-Number", "X-Phone"):
+		val = _get_header_ci(hdr)
+		if val and len(_digits(val)) >= 10:
+			candidates.append(val)
+
+	# Deduplicate preserving order
+	seen = set()
+	unique = []
+	for c in candidates:
+		d10 = _digits(c)[-10:]
+		if len(d10) == 10 and d10 not in seen:
+			seen.add(d10)
+			unique.append(c)
+	return unique
+
+
+def _sql_clean_phone_expr(col: str) -> str:
+	return (
+		f"REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(IFNULL({col}, ''), '+', ''), '-', ''), ' ', ''), '(', ''), ')', '')"
+	)
+
+
+def find_customer_by_phone_any(phone: str) -> dict | None:
+	"""
+	Look up an active Customer by the last 10 digits across:
+	1. Customer.mobile_no (primary)
+	2. Linked Contact primary mobile/phone
+	3. Customer.custom_secondary_phone (secondary)
+	4. Linked Contact secondary/other phone numbers
+	"""
+	digits = _digits(phone)
+	if len(digits) < 10:
+		return None
+	p10 = digits[-10:]
+	params = {"p10": p10}
+
+	cust_id = None
+	matched_on = None
+
+	# 1. Customer.mobile_no (primary)
+	cust_mob_expr = _sql_clean_phone_expr("mobile_no")
+	rows = frappe.db.sql(
+		f"""
+		SELECT name FROM `tabCustomer`
+		WHERE IFNULL(disabled, 0) = 0
+		  AND CHAR_LENGTH({cust_mob_expr}) >= 10
+		  AND RIGHT({cust_mob_expr}, 10) = %(p10)s
+		ORDER BY modified DESC
+		LIMIT 1
+		""",
+		params,
+	)
+	if rows:
+		cust_id = rows[0][0]
+		matched_on = "customer_primary"
+
+	# 2. Linked Contact primary phone/mobile
+	if not cust_id:
+		cp_expr = _sql_clean_phone_expr("cp.phone")
+		rows = frappe.db.sql(
+			f"""
+			SELECT c.name
+			FROM `tabContact Phone` cp
+			JOIN `tabDynamic Link` dl ON dl.parent = cp.parent AND dl.parenttype = 'Contact'
+			JOIN `tabCustomer` c ON c.name = dl.link_name
+			WHERE dl.link_doctype = 'Customer'
+			  AND IFNULL(c.disabled, 0) = 0
+			  AND (IFNULL(cp.is_primary_mobile_no, 0) = 1 OR IFNULL(cp.is_primary_phone, 0) = 1)
+			  AND CHAR_LENGTH({cp_expr}) >= 10
+			  AND RIGHT({cp_expr}, 10) = %(p10)s
+			ORDER BY c.modified DESC
+			LIMIT 1
+			""",
+			params,
+		)
+		if rows:
+			cust_id = rows[0][0]
+			matched_on = "contact_primary"
+
+	if not cust_id:
+		c_mob_expr = _sql_clean_phone_expr("ct.mobile_no")
+		rows = frappe.db.sql(
+			f"""
+			SELECT c.name
+			FROM `tabContact` ct
+			JOIN `tabDynamic Link` dl ON dl.parent = ct.name AND dl.parenttype = 'Contact'
+			JOIN `tabCustomer` c ON c.name = dl.link_name
+			WHERE dl.link_doctype = 'Customer'
+			  AND IFNULL(c.disabled, 0) = 0
+			  AND CHAR_LENGTH({c_mob_expr}) >= 10
+			  AND RIGHT({c_mob_expr}, 10) = %(p10)s
+			ORDER BY c.modified DESC
+			LIMIT 1
+			""",
+			params,
+		)
+		if rows:
+			cust_id = rows[0][0]
+			matched_on = "contact_primary"
+
+	# 3. Customer.custom_secondary_phone (secondary)
+	if not cust_id and frappe.get_meta("Customer").has_field("custom_secondary_phone"):
+		sec_expr = _sql_clean_phone_expr("custom_secondary_phone")
+		rows = frappe.db.sql(
+			f"""
+			SELECT name FROM `tabCustomer`
+			WHERE IFNULL(disabled, 0) = 0
+			  AND CHAR_LENGTH({sec_expr}) >= 10
+			  AND RIGHT({sec_expr}, 10) = %(p10)s
+			ORDER BY modified DESC
+			LIMIT 1
+			""",
+			params,
+		)
+		if rows:
+			cust_id = rows[0][0]
+			matched_on = "customer_secondary"
+
+	# 4. Linked Contact any / secondary phone
+	if not cust_id:
+		cp_expr = _sql_clean_phone_expr("cp.phone")
+		rows = frappe.db.sql(
+			f"""
+			SELECT c.name
+			FROM `tabContact Phone` cp
+			JOIN `tabDynamic Link` dl ON dl.parent = cp.parent AND dl.parenttype = 'Contact'
+			JOIN `tabCustomer` c ON c.name = dl.link_name
+			WHERE dl.link_doctype = 'Customer'
+			  AND IFNULL(c.disabled, 0) = 0
+			  AND CHAR_LENGTH({cp_expr}) >= 10
+			  AND RIGHT({cp_expr}, 10) = %(p10)s
+			ORDER BY c.modified DESC
+			LIMIT 1
+			""",
+			params,
+		)
+		if rows:
+			cust_id = rows[0][0]
+			matched_on = "contact_secondary"
+
+	if not cust_id:
+		c_ph_expr = _sql_clean_phone_expr("ct.phone")
+		rows = frappe.db.sql(
+			f"""
+			SELECT c.name
+			FROM `tabContact` ct
+			JOIN `tabDynamic Link` dl ON dl.parent = ct.name AND dl.parenttype = 'Contact'
+			JOIN `tabCustomer` c ON c.name = dl.link_name
+			WHERE dl.link_doctype = 'Customer'
+			  AND IFNULL(c.disabled, 0) = 0
+			  AND CHAR_LENGTH({c_ph_expr}) >= 10
+			  AND RIGHT({c_ph_expr}, 10) = %(p10)s
+			ORDER BY c.modified DESC
+			LIMIT 1
+			""",
+			params,
+		)
+		if rows:
+			cust_id = rows[0][0]
+			matched_on = "contact_secondary"
+
+	if not cust_id:
+		return None
+
+	cust = frappe.get_doc("Customer", cust_id)
+	primary_mobile = _format_whatsapp_display_phone(getattr(cust, "mobile_no", "") or "")
+	sec_list = []
+	if getattr(cust, "custom_secondary_phone", None):
+		sec_list.append(_format_whatsapp_display_phone(cust.custom_secondary_phone))
+
+	contact_id = getattr(cust, "customer_primary_contact", None)
+	if not contact_id:
+		contact_id = frappe.db.get_value(
+			"Dynamic Link",
+			{"link_doctype": "Customer", "link_name": cust.name, "parenttype": "Contact"},
+			"parent",
+		)
+
+	if contact_id and frappe.db.exists("Contact", contact_id):
+		c_doc = frappe.get_doc("Contact", contact_id)
+		for row in (c_doc.get("phone_nos") or []):
+			fmt = _format_whatsapp_display_phone(row.phone)
+			if not fmt:
+				continue
+			if not primary_mobile and (row.is_primary_mobile_no or row.is_primary_phone):
+				primary_mobile = fmt
+			elif fmt != primary_mobile and fmt not in sec_list:
+				sec_list.append(fmt)
+		if not primary_mobile and c_doc.mobile_no:
+			primary_mobile = _format_whatsapp_display_phone(c_doc.mobile_no)
+
+	address_line1 = ""
+	city = ""
+	state = ""
+	addr_id = getattr(cust, "customer_primary_address", None)
+	if not addr_id:
+		addr_id = frappe.db.get_value(
+			"Dynamic Link",
+			{"link_doctype": "Customer", "link_name": cust.name, "parenttype": "Address"},
+			"parent",
+		)
+	if addr_id and frappe.db.exists("Address", addr_id):
+		addr = frappe.db.get_value("Address", addr_id, ["address_line1", "city", "state"], as_dict=True)
+		if addr:
+			address_line1 = addr.address_line1 or ""
+			city = addr.city or ""
+			state = addr.state or ""
+
+	return {
+		"customer_id": cust.name,
+		"customer_name": cust.customer_name or cust.name,
+		"customer_type": cust.customer_type or "Individual",
+		"mobile_no": primary_mobile,
+		"secondary_phone": ", ".join(sec_list),
+		"matched_on": matched_on,
+		"matched_phone": _format_whatsapp_display_phone(p10),
+		"email_id": getattr(cust, "email_id", "") or "",
+		"address_line1": address_line1,
+		"city": city,
+		"state": state,
+		"primary_contact": contact_id or "",
+	}
+
+
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
+def validate_whatsapp_customer(phone: str | None = None, **kwargs: object) -> Response:
+	"""
+	AskEva Chatbot Validator endpoint.
+
+	Checks whether the WhatsApp mobile number matches a Customer's primary or secondary
+	contact in ERPNext. Returns flat JSON (200 if found, 404 if not found, 400 if phone
+	is missing/invalid) so AskEva Response Mapping can bind `customer_name`.
+	"""
+	payload = _parse_chatbot_request_payload()
+	for k, v in kwargs.items():
+		if k != "cmd" and v is not None:
+			payload.setdefault(k, v)
+	if phone:
+		payload["phone"] = phone
+	auth_err = _verify_chatbot_request(payload)
+	if auth_err is not None:
+		return auth_err
+
+	candidates = _extract_phone_candidates(payload)
+	if not candidates:
+		return _json_response(
+			{
+				"status": "error",
+				"valid": False,
+				"found": False,
+				"customer_name": "",
+				"message": "Valid 10-digit WhatsApp mobile number is required (pass ?phone=... or JSON body).",
+			},
+			status_code=400,
+		)
+
+	customer = None
+	for phone in candidates:
+		customer = find_customer_by_phone_any(phone)
+		if customer:
+			break
+
+	if not customer:
+		return _json_response(
+			{
+				"status": "error",
+				"valid": False,
+				"found": False,
+				"customer_name": "",
+				"checked_phone": _format_whatsapp_display_phone(candidates[0]),
+				"message": "Your number is not registered in our system.",
+			},
+			status_code=404,
+		)
+
+	return _json_response(
+		{
+			"status": "success",
+			"valid": True,
+			"found": True,
+			**customer,
+		},
+		status_code=200,
+	)
+
+
+def _match_link_ignore_case(doctype: str, raw_value: str, exclude_prefix: str = None) -> str | None:
+	val = (raw_value or "").strip()
+	if not val:
+		return None
+	if frappe.db.exists(doctype, val) and not (exclude_prefix and val.startswith(exclude_prefix)):
+		return val
+	names = frappe.get_all(doctype, pluck="name", ignore_permissions=True)
+	lower = val.lower()
+	for name in names:
+		if exclude_prefix and name.startswith(exclude_prefix):
+			continue
+		if name.lower() == lower:
+			return name
+	return None
+
+
+WHATSAPP_TICKET_STATUS = "WhatsApp"
+
+
+def _ensure_whatsapp_ticket_status() -> str:
+	"""Ensure the dedicated 'WhatsApp' HD Ticket Status exists so WhatsApp tickets are clearly tagged."""
+	if not frappe.db.exists("HD Ticket Status", WHATSAPP_TICKET_STATUS):
+		doc = frappe.get_doc({
+			"doctype": "HD Ticket Status",
+			"label_agent": WHATSAPP_TICKET_STATUS,
+			"label_customer": WHATSAPP_TICKET_STATUS,
+			"category": "Open",
+			"color": "Green",
+			"enabled": 1,
+			"different_view": 0,
+			"order": 1,
+		})
+		doc.insert(ignore_permissions=True)
+		frappe.cache().delete_value("enabled_hd_ticket_statuses")
+	return WHATSAPP_TICKET_STATUS
+
+
+@frappe.whitelist(allow_guest=True, methods=["POST", "GET"])
+def create_ticket_from_whatsapp_flow(**kwargs: object) -> Response:
+	"""
+	Create a Service HD Ticket from an AskEva WhatsApp Flow form submission.
+
+	WhatsApp tickets capture subject, required spares, and branch only;
+	custom_machine_type_list is intentionally skipped (filled later in ERP by
+	Chief Technician/Admin), custom_date defaults to today's date, ticket_type
+	is fixed to 'Service', and status is set to 'WhatsApp'.
+	"""
+	payload = _parse_chatbot_request_payload()
+	for k, v in kwargs.items():
+		if k != "cmd" and v is not None:
+			payload.setdefault(k, v)
+	auth_err = _verify_chatbot_request(payload)
+	if auth_err is not None:
+		return auth_err
+
+	# Merge nested flow submission dicts onto a flat view (top-level keys win if duplicated)
+	fields = {}
+	for nested_key in ("response_json", "flow_response", "data"):
+		if isinstance(payload.get(nested_key), dict):
+			fields.update(payload[nested_key])
+	fields.update({k: v for k, v in payload.items() if not isinstance(v, dict)})
+
+	customer_info = None
+	explicit_customer = (fields.get("customer_id") or fields.get("customer") or "").strip()
+	if explicit_customer and frappe.db.exists("Customer", explicit_customer):
+		c_doc = frappe.get_doc("Customer", explicit_customer)
+		customer_info = {
+			"customer_id": c_doc.name,
+			"customer_name": c_doc.customer_name or c_doc.name,
+		}
+
+	phone_candidates = _extract_phone_candidates(payload)
+	if not customer_info:
+		for phone in phone_candidates:
+			customer_info = find_customer_by_phone_any(phone)
+			if customer_info:
+				break
+
+	if not customer_info:
+		return _json_response(
+			{
+				"status": "error",
+				"ticket_no": "",
+				"message": "Customer not registered for this WhatsApp number.",
+			},
+			status_code=404,
+		)
+
+	orig_user = frappe.session.user
+	try:
+		frappe.set_user("Administrator")
+
+		wa_status = _ensure_whatsapp_ticket_status()
+
+		doc = frappe.new_doc("HD Ticket")
+		doc.flags.whatsapp_ticket_status = wa_status
+		doc.status = wa_status
+		doc.customer = customer_info["customer_id"]
+		doc.custom_customer_name = (fields.get("customer_name") or customer_info.get("customer_name") or "").strip()
+
+		if phone_candidates:
+			doc.custom_customer_mobile_number = _format_whatsapp_display_phone(phone_candidates[0])
+		elif customer_info.get("mobile_no"):
+			doc.custom_customer_mobile_number = customer_info["mobile_no"]
+
+		sec_phone = (fields.get("secondary_phone") or fields.get("custom__secondary_phone_number") or "").strip()
+		if sec_phone:
+			doc.custom__secondary_phone_number = _format_whatsapp_display_phone(sec_phone)
+
+		if fields.get("address") or fields.get("custom_address"):
+			doc.custom_address = str(fields.get("address") or fields.get("custom_address")).strip()
+		if fields.get("city") or fields.get("custom_city__district_"):
+			doc.custom_city__district_ = str(fields.get("city") or fields.get("custom_city__district_")).strip()
+		if fields.get("state") or fields.get("custom_state"):
+			doc.custom_state = str(fields.get("state") or fields.get("custom_state")).strip()
+
+		# Date: always take the current date when ticket is created via WhatsApp
+		doc.custom_date = frappe.utils.nowdate()
+
+		# Call Type / Ticket Type: always Service for WhatsApp-raised tickets
+		service_type = _match_link_ignore_case("HD Ticket Type", "Service") or _match_link_ignore_case("HD Ticket Type", "Unspecified")
+		if service_type:
+			doc.ticket_type = service_type
+
+		# Branch
+		raw_branch = (fields.get("custom_branch") or fields.get("branch") or "").strip()
+		matched_branch = _match_link_ignore_case("Branch", raw_branch, exclude_prefix="All ") if raw_branch else None
+		if matched_branch:
+			doc.custom_branch = matched_branch
+
+		# Required spares & optional description
+		spares = (
+			fields.get("custom_required_spares")
+			or fields.get("required_spares")
+			or fields.get("required_spare")
+			or fields.get("spares")
+			or ""
+		).strip()
+		if spares:
+			doc.custom_required_spares = spares
+
+		desc = (fields.get("description") or fields.get("remarks") or fields.get("notes") or fields.get("issue_details") or "").strip()
+		if desc:
+			doc.description = desc
+
+		# Intentionally skip custom_machine_type_list: Chief Technician / Admin will fill machine details in ERP later.
+
+		# Subject (reqd)
+		raw_subject = (
+			fields.get("subject")
+			or fields.get("issue")
+			or fields.get("problem")
+			or ""
+		).strip()
+		if not raw_subject and desc:
+			raw_subject = desc[:140]
+		if not raw_subject:
+			raw_subject = f"WhatsApp Service Request - {doc.custom_customer_name or doc.customer}"
+		doc.subject = raw_subject[:140]
+
+		doc.insert(ignore_permissions=True)
+		frappe.local.message_log = []
+		frappe.db.commit()
+
+		return _json_response(
+			{
+				"status": "success",
+				"ticket_no": doc.name,
+				"ticket_id": doc.name,
+				"subject": doc.subject,
+				"required_spares": doc.get("custom_required_spares") or "",
+				"customer_id": doc.customer,
+				"customer_name": doc.custom_customer_name or customer_info["customer_name"],
+				"branch": doc.get("custom_branch") or "",
+				"ticket_type": doc.get("ticket_type") or "Service",
+				"ticket_date": str(doc.custom_date),
+				"ticket_status": doc.status,
+				"message": f"Support ticket {doc.name} created successfully.",
+			},
+			status_code=200,
+		)
+	except Exception as e:
+		frappe.db.rollback()
+		frappe.log_error(frappe.get_traceback(), "WhatsApp Flow Ticket Creation Failed")
+		return _json_response(
+			{
+				"status": "error",
+				"ticket_no": "",
+				"message": str(e),
+			},
+			status_code=400,
+		)
+	finally:
+		frappe.set_user(orig_user)
