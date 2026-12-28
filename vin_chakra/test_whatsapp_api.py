@@ -463,7 +463,7 @@ class TestAskEvaInvoiceDispatch(unittest.TestCase):
 					"token": "test_chatbot_secret_12345",
 					"User phone number": "919840556677",
 					"Subject": "Thread cutting issue",
-					"Required Spares": "Rotary Hook, Bobbin Case",
+					"Spare Required": "Rotary Hook, Bobbin Case",
 					"Branch": branch or "",
 					# Even if caller passes another ticket_type or machine fields, WhatsApp enforces Service and skips machines
 					"ticket_type": "Installation",

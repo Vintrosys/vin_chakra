@@ -1750,7 +1750,14 @@ def create_ticket_from_whatsapp_flow(**kwargs: object) -> Response:
 			doc.custom_branch = matched_branch
 
 		# Required spares & optional description
-		spares = _pick_field("custom_required_spares", "required_spares", "required_spare", "spares")
+		spares = _pick_field(
+			"custom_required_spares",
+			"required_spares",
+			"required_spare",
+			"spare_required",
+			"spares_required",
+			"spares",
+		)
 		if spares:
 			doc.custom_required_spares = spares
 
