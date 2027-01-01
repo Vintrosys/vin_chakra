@@ -1574,6 +1574,94 @@ def find_customer_by_phone_any(phone: str) -> dict | None:
 	}
 
 
+_KNOWN_CONTACTS_CACHE_KEY = "askeva_validator_known_contacts"
+_KNOWN_CONTACTS_CACHE_TTL = 300  # 5 minutes
+
+
+def _collect_all_customer_phones() -> list[str]:
+	"""Every phone number on an enabled Customer or its linked Contacts,
+	deduplicated and formatted as a '91<10 digits>' WhatsApp-style id."""
+	found: set[str] = set()
+
+	def _add(raw):
+		digits = _digits(raw)
+		if len(digits) >= 10:
+			found.add(f"91{digits[-10:]}")
+
+	has_secondary = frappe.get_meta("Customer").has_field("custom_secondary_phone")
+	select_cols = "mobile_no" + (", custom_secondary_phone" if has_secondary else "")
+	for row in frappe.db.sql(
+		f"SELECT {select_cols} FROM `tabCustomer` WHERE IFNULL(disabled, 0) = 0",
+		as_dict=True,
+	):
+		_add(row.mobile_no)
+		if has_secondary:
+			_add(row.custom_secondary_phone)
+
+	for row in frappe.db.sql(
+		"""
+		SELECT cp.phone
+		FROM `tabContact Phone` cp
+		JOIN `tabDynamic Link` dl ON dl.parent = cp.parent AND dl.parenttype = 'Contact'
+		JOIN `tabCustomer` c ON c.name = dl.link_name
+		WHERE dl.link_doctype = 'Customer' AND IFNULL(c.disabled, 0) = 0
+		""",
+		as_dict=True,
+	):
+		_add(row.phone)
+
+	for row in frappe.db.sql(
+		"""
+		SELECT ct.mobile_no
+		FROM `tabContact` ct
+		JOIN `tabDynamic Link` dl ON dl.parent = ct.name AND dl.parenttype = 'Contact'
+		JOIN `tabCustomer` c ON c.name = dl.link_name
+		WHERE dl.link_doctype = 'Customer' AND IFNULL(c.disabled, 0) = 0
+		""",
+		as_dict=True,
+	):
+		_add(row.mobile_no)
+
+	return sorted(found)
+
+
+def _get_known_contacts() -> list[dict]:
+	"""Cached for a few minutes: AskEva's Validator node has no per-request
+	phone to look up (see list_whatsapp_known_contacts below), so it re-fetches
+	this same list on every single incoming WhatsApp message — a full
+	Customer+Contact table scan per message would be wasteful."""
+	cached = frappe.cache().get_value(_KNOWN_CONTACTS_CACHE_KEY)
+	if cached is None:
+		cached = [{"contact": p} for p in _collect_all_customer_phones()]
+		frappe.cache().set_value(_KNOWN_CONTACTS_CACHE_KEY, cached, expires_in_sec=_KNOWN_CONTACTS_CACHE_TTL)
+	return cached
+
+
+def _json_array_response(payload: list, status_code: int = 200) -> Response:
+	return Response(response=json.dumps(payload, default=str), status=status_code, mimetype="application/json")
+
+
+@frappe.whitelist(allow_guest=True, methods=["GET"])
+def list_whatsapp_known_contacts() -> Response:
+	"""
+	Bound to the chatbot's Validator node (Condition Source: "Meta webhook
+	payload"). Per AskEva support, this node type sends a bare GET with no
+	query params or body and does the phone match itself, comparing "User
+	phone number" against whichever response key you pick under Condition
+	Comparison (set that to "contact" here) — so unlike every other endpoint
+	in this module, there is no phone to look up: this just hands back every
+	known Customer/Contact phone number as a flat top-level JSON array.
+
+	Always answers HTTP 200, even on auth failure (as `[]`): AskEva silently
+	abandons the Validator node and falls back to the chatbot's Root node on
+	anything else — a non-2xx status, or a body shaped like {"data": [...]}
+	instead of a bare array — so there is no error-object failure mode here.
+	"""
+	if _check_chatbot_auth({}):
+		return _json_array_response([])
+	return _json_array_response(_get_known_contacts())
+
+
 _SAMPLE_CUSTOMER = {
 	"status": "success",
 	"success": True,
