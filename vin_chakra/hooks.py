@@ -145,6 +145,16 @@ doc_events = {
 			"vin_chakra.vin_chakra.page.technician_portal.technician_portal.share_bills_with_core_member"
 		]
 	},
+	"Customer": {
+		"after_insert": "vin_chakra.whatsapp_api.invalidate_known_contacts_cache",
+		"on_update": "vin_chakra.whatsapp_api.invalidate_known_contacts_cache",
+		"on_trash": "vin_chakra.whatsapp_api.invalidate_known_contacts_cache"
+	},
+	"Contact": {
+		"after_insert": "vin_chakra.whatsapp_api.invalidate_known_contacts_cache",
+		"on_update": "vin_chakra.whatsapp_api.invalidate_known_contacts_cache",
+		"on_trash": "vin_chakra.whatsapp_api.invalidate_known_contacts_cache"
+	},
 	"Expense Claim": {
 		"validate": "vin_chakra.technician_api.validate_expense_claim",
 		"on_cancel": [
