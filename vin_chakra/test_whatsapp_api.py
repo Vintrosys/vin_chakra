@@ -526,3 +526,42 @@ class TestAskEvaInvoiceDispatch(unittest.TestCase):
 			self._cleanup.append(("HD Ticket", data_nested["ticket_no"]))
 		finally:
 			frappe.set_user("Administrator")
+
+	def test_list_whatsapp_known_contacts_supports_query_token_and_contact_phones(self):
+		import json as _json
+
+		cust = self._make_customer_with_contact(name="ZZ Validator List Cust", primary="9840998877", secondary="9840665544")
+		whatsapp_api.invalidate_known_contacts_cache()
+
+		settings = frappe.get_single("AskEva Settings")
+		prev_enable = settings.enable_chatbot_api
+		prev_token = settings.chatbot_api_token
+		settings.enable_chatbot_api = 1
+		settings.chatbot_api_token = "test_validator_secret_987"
+		settings.save(ignore_permissions=True)
+		frappe.db.commit()
+
+		frappe.set_user("Guest")
+		try:
+			# Bad token -> HTTP 200 with empty list
+			resp_bad = whatsapp_api.list_whatsapp_known_contacts(token="wrong")
+			self.assertEqual(resp_bad.status_code, 200)
+			self.assertEqual(_json.loads(resp_bad.get_data(as_text=True)), [])
+
+			# Valid ?token= query arg -> HTTP 200 top-level array including primary & Contact secondary
+			resp_ok = whatsapp_api.list_whatsapp_known_contacts(token="test_validator_secret_987")
+			self.assertEqual(resp_ok.status_code, 200)
+			rows = _json.loads(resp_ok.get_data(as_text=True))
+			self.assertIsInstance(rows, list)
+			contacts = {r["contact"] for r in rows}
+			self.assertIn("919840998877", contacts)
+			self.assertIn("919840665544", contacts)
+			self.assertIn("919840778899", contacts)
+			self.assertTrue(cust.name)
+		finally:
+			frappe.set_user("Administrator")
+			whatsapp_api.invalidate_known_contacts_cache()
+			settings.enable_chatbot_api = prev_enable
+			settings.chatbot_api_token = prev_token
+			settings.save(ignore_permissions=True)
+			frappe.db.commit()

@@ -1148,15 +1148,21 @@ def _get_header_ci(header_name: str) -> str:
 
 
 def _parse_askeva_request() -> dict:
-	"""Collect everything AskEva might have sent: query/form params plus a raw
-	JSON body (both the Validator and the Flow node POST JSON)."""
+	"""Collect everything AskEva might have sent: URL query args, form params,
+	plus a raw JSON body (for both the Validator and Flow nodes)."""
 	payload = {}
+	req = getattr(frappe.local, "request", None)
+	if req is not None:
+		args = getattr(req, "args", None) or {}
+		for k, v in args.items():
+			if k != "cmd":
+				payload[k] = v
+
 	form = getattr(frappe, "form_dict", None) or {}
 	for k, v in form.items():
 		if k != "cmd":
 			payload[k] = v
 
-	req = getattr(frappe.local, "request", None)
 	if req is not None:
 		try:
 			raw = req.get_data(as_text=True) or ""
@@ -1612,7 +1618,7 @@ def _collect_all_customer_phones() -> list[str]:
 
 	for row in frappe.db.sql(
 		"""
-		SELECT ct.mobile_no
+		SELECT ct.mobile_no, ct.phone
 		FROM `tabContact` ct
 		JOIN `tabDynamic Link` dl ON dl.parent = ct.name AND dl.parenttype = 'Contact'
 		JOIN `tabCustomer` c ON c.name = dl.link_name
@@ -1621,8 +1627,14 @@ def _collect_all_customer_phones() -> list[str]:
 		as_dict=True,
 	):
 		_add(row.mobile_no)
+		_add(row.phone)
 
 	return sorted(found)
+
+
+def invalidate_known_contacts_cache(doc: object = None, method: object = None) -> None:
+	"""Clear the Validator known-contacts cache when a Customer or Contact changes."""
+	frappe.cache().delete_value(_KNOWN_CONTACTS_CACHE_KEY)
 
 
 def _get_known_contacts() -> list[dict]:
@@ -1641,13 +1653,13 @@ def _json_array_response(payload: list, status_code: int = 200) -> Response:
 	return Response(response=json.dumps(payload, default=str), status=status_code, mimetype="application/json")
 
 
-@frappe.whitelist(allow_guest=True, methods=["GET"])
-def list_whatsapp_known_contacts() -> Response:
+@frappe.whitelist(allow_guest=True, methods=["GET", "POST"])
+def list_whatsapp_known_contacts(token: str | None = None, **kwargs: object) -> Response:
 	"""
 	Bound to the chatbot's Validator node (Condition Source: "Meta webhook
-	payload"). Per AskEva support, this node type sends a bare GET with no
-	query params or body and does the phone match itself, comparing "User
-	phone number" against whichever response key you pick under Condition
+	payload"). Per AskEva support, this node type sends a bare request with no
+	phone lookup and does the phone match itself, comparing "User phone
+	number" against whichever response key you pick under Condition
 	Comparison (set that to "contact" here) — so unlike every other endpoint
 	in this module, there is no phone to look up: this just hands back every
 	known Customer/Contact phone number as a flat top-level JSON array.
@@ -1657,7 +1669,16 @@ def list_whatsapp_known_contacts() -> Response:
 	anything else — a non-2xx status, or a body shaped like {"data": [...]}
 	instead of a bare array — so there is no error-object failure mode here.
 	"""
-	if _check_chatbot_auth({}):
+	payload = _parse_askeva_request()
+	for k, v in kwargs.items():
+		if k != "cmd" and v is not None:
+			payload.setdefault(k, v)
+	if token:
+		payload["token"] = token
+
+	lookup = _build_lookup(payload)
+	if _check_chatbot_auth(lookup):
+		_log_chatbot_payload_miss("list_whatsapp_known_contacts_auth", payload)
 		return _json_array_response([])
 	return _json_array_response(_get_known_contacts())
 
