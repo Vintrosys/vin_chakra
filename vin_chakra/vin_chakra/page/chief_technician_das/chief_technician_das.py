@@ -1,6 +1,7 @@
 import json
 
 import frappe
+from frappe.desk.query_report import get_reference_report
 from vin_chakra.api import get_branches
 from vin_chakra.vin_chakra.custom.employee import get_core_assignees
 from vin_chakra.technician_api import enrich_tickets_customer_details
@@ -179,6 +180,36 @@ def validate_ticket_assignee(doc, method=None):
                 frappe.utils.get_fullname(doc.allocated_to), branch
             )
         )
+
+
+@frappe.whitelist()
+def get_dashboard_reports() -> list[dict]:
+    """Enabled vin_chakra reports the logged-in user can open, for the Reports dropdown.
+
+    Applies the same checks Frappe runs when a report is opened (query_report.get_report_doc):
+    the report's roles + "report" permission on its reference doctype.
+    """
+    if not ("Chief Technician" in frappe.get_roles() or "System Manager" in frappe.get_roles()):
+        frappe.throw("You are not permitted to access this dashboard.", frappe.PermissionError)
+
+    names = frappe.get_all(
+        "Report", filters={"module": "vin_chakra", "disabled": 0}, order_by="name asc", pluck="name"
+    )
+    reports = []
+    for name in names:
+        report = frappe.get_doc("Report", name)
+        # A Custom Report is opened with the access rules of the report it is based on
+        source = get_reference_report(report) if report.report_type == "Custom Report" else report
+        if source.disabled or not source.is_permitted():
+            continue
+        if not frappe.has_permission(source.ref_doctype, "report"):
+            continue
+        reports.append({
+            "name": report.name,
+            "report_type": report.report_type,
+            "ref_doctype": report.ref_doctype,
+        })
+    return reports
 
 
 @frappe.whitelist()
