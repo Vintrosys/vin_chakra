@@ -346,6 +346,10 @@ class ChiefTechnicianDashboard {
                         <button class="ct-tab-btn" data-tab="analytics"><i class="fa fa-pie-chart"></i> Analytics & Leaderboard</button>
                         <button class="ct-tab-btn" data-tab="movement"><i class="fa fa-map-marker"></i> Technician Map</button>
                         <button class="ct-tab-btn" data-tab="attendance"><i class="fa fa-clock-o"></i> Attendance</button>
+                        <div class="ct-reports-dropdown" style="position: relative;">
+                            <button class="ct-tab-btn" id="ct-btn-reports" aria-haspopup="true" aria-expanded="false"><i class="fa fa-file-text-o"></i> Reports <i class="fa fa-caret-down"></i></button>
+                            <div class="ct-reports-menu" style="display: none; position: absolute; left: 0; top: 100%; background: white; border: 1px solid #e2e8f0; border-radius: 6px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); z-index: 1000; min-width: 220px; max-height: 320px; overflow-y: auto; margin-top: 8px;"></div>
+                        </div>
                     </div>
                     
                     <div style="display: flex; gap: 10px; align-items: center;">
@@ -1066,7 +1070,7 @@ class ChiefTechnicianDashboard {
         let self = this;
 
         // Tab switching
-        this.wrapper.on("click", ".ct-tab-btn", function () {
+        this.wrapper.on("click", ".ct-tab-btn[data-tab]", function () {
             let tab = $(this).data("tab");
             self.wrapper.find(".ct-tab-btn").removeClass("active");
             $(this).addClass("active");
@@ -1074,6 +1078,39 @@ class ChiefTechnicianDashboard {
             self.update_url(true);
             self.render_view_structure();
             self.load_data();
+        });
+
+        // Reports dropdown (not a tab: it opens a menu and leaves the current tab as it is)
+        this.wrapper.on("click", "#ct-btn-reports", function () {
+            if (self.wrapper.find(".ct-reports-menu").is(":visible")) {
+                self.close_reports_menu();
+            } else {
+                self.open_reports_menu();
+            }
+        });
+
+        this.wrapper.on("click", ".ct-report-option", function () {
+            let report = $(this).data("report");
+            self.close_reports_menu();
+            if (report.report_type === "Report Builder") {
+                frappe.set_route("List", report.ref_doctype, "Report", report.name);
+            } else {
+                frappe.set_route("query-report", report.name);
+            }
+        });
+
+        // Hover effects for the report options
+        this.wrapper.on("mouseenter", ".ct-report-option", function () {
+            $(this).css("background-color", "#f8fafc");
+        });
+        this.wrapper.on("mouseleave", ".ct-report-option", function () {
+            $(this).css("background-color", "white");
+        });
+
+        $(document).off("click.ct_reports").on("click.ct_reports", function (e) {
+            if (!$(e.target).closest(".ct-reports-dropdown").length) {
+                self.close_reports_menu();
+            }
         });
 
         // View switching
@@ -2543,6 +2580,40 @@ class ChiefTechnicianDashboard {
         if (this.map_customer_control) this.map_customer_control.set_value("");
         this.wrapper.find("#ct-loader").show();
         this.load_movement_data();
+    }
+
+    close_reports_menu() {
+        this.wrapper.find(".ct-reports-menu").hide();
+        this.wrapper.find("#ct-btn-reports").attr("aria-expanded", "false");
+    }
+
+    // Fetched on every open, so newly added or enabled reports show without a page reload
+    open_reports_menu() {
+        let menu = this.wrapper.find(".ct-reports-menu");
+        let show_message = (text) => menu.empty().append($('<div style="padding: 8px 12px; font-size: 13px; color: var(--ct-text-muted);">').text(text));
+
+        show_message(__("Loading..."));
+        menu.show();
+        this.wrapper.find("#ct-btn-reports").attr("aria-expanded", "true");
+
+        frappe.call({
+            method: "vin_chakra.vin_chakra.page.chief_technician_das.chief_technician_das.get_dashboard_reports",
+            callback: (r) => {
+                let reports = r.message || [];
+                if (!reports.length) {
+                    show_message(__("No reports available"));
+                    return;
+                }
+                menu.empty();
+                reports.forEach((report) => {
+                    $('<button type="button" class="ct-report-option" style="display: block; width: 100%; padding: 8px 12px; border: none; border-bottom: 1px solid #f1f5f9; background: white; text-align: left; font-size: 13px; font-weight: 500; cursor: pointer;">')
+                        .text(__(report.name))
+                        .data("report", report)
+                        .appendTo(menu);
+                });
+            },
+            error: () => show_message(__("Could not load reports"))
+        });
     }
 
     load_attendance_data() {
